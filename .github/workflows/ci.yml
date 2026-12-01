@@ -12,6 +12,19 @@ jobs:
   test:
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: saga
+          POSTGRES_PASSWORD: saga
+          POSTGRES_DB: orders_test
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U saga -d orders_test"
+          --health-interval 2s --health-timeout 2s --health-retries 15
+    env:
+      SAGA_TEST_DATABASE_URL: postgres://saga:saga@localhost:5432/orders_test?sslmode=disable
     steps:
       - uses: actions/checkout@v5
       - uses: actions/setup-go@v6
@@ -19,7 +32,7 @@ jobs:
           go-version-file: go.mod
       - name: Vet
         run: go vet ./...
-      - name: Test
+      - name: Test (unit, PostgreSQL, in-memory Kafka)
         run: go test -race -coverpkg=./internal/... -coverprofile=coverage.out ./...
       - name: Coverage
         run: go tool cover -func=coverage.out | tail -1

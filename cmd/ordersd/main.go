@@ -14,6 +14,8 @@ import (
 	"github.com/Nguyenngoctruong274/go-saga-orders/internal/httpapi"
 	"github.com/Nguyenngoctruong274/go-saga-orders/internal/kafka"
 	"github.com/Nguyenngoctruong274/go-saga-orders/internal/message"
+	"github.com/Nguyenngoctruong274/go-saga-orders/internal/outbox"
+	"github.com/Nguyenngoctruong274/go-saga-orders/internal/postgres"
 	"github.com/Nguyenngoctruong274/go-saga-orders/internal/service"
 )
 
@@ -34,6 +36,21 @@ func run() error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
+	// The database comes first: ordersd cannot do anything without it, so
+	// it fails at start rather than serving a readiness probe that never
+	// turns green. Migrations run under an advisory lock, once for all
+	// instances starting together.
+	startCtx, cancelStart := context.WithTimeout(ctx, 30*time.Second)
+	db, err := postgres.Open(startCtx, cfg.DatabaseURL, cfg.DBMaxConns)
+	if err == nil {
+		err = postgres.Migrate(startCtx, db)
+	}
+	cancelStart()
+	if err != nil {
+		return err
+	}
+	defer db.Close()
+
 	kc, err := kafka.NewClient(kafka.Options{Brokers: cfg.KafkaBrokers, ClientID: string(cfg.Service), Logger: logger})
 	if err != nil {
 		return err
@@ -48,11 +65,35 @@ func run() error {
 		}
 	}()
 
+	// The relay publishes what sagas wrote to the outbox. The store wakes
+	// it after each commit that queued messages; other instances' rows
+	// are picked up by its poll. It stops with the process and is waited
+	// for before the database closes.
+	var relay *outbox.Relay
+	store := postgres.NewStore(db, postgres.OnOutbox(func() { relay.Wake() }))
+	relay = outbox.New(store, kc, logger, outbox.Options{})
+	relayCtx, stopRelay := context.WithCancel(context.Background())
+	relayDone := make(chan struct{})
+	go func() {
+		defer close(relayDone)
+		_ = relay.Run(relayCtx)
+	}()
+	defer func() {
+		stopRelay()
+		<-relayDone
+		logger.Info("outbox relay stopped")
+	}()
+
 	srv := service.New(logger, service.Options{
 		Addr:            cfg.HTTPAddr,
 		ShutdownDrain:   cfg.ShutdownDrain,
 		ShutdownTimeout: cfg.ShutdownTimeout,
-		Check:           kc.Ping,
+		Check: func(ctx context.Context) error {
+			if err := db.PingContext(ctx); err != nil {
+				return fmt.Errorf("postgres: %w", err)
+			}
+			return kc.Ping(ctx)
+		},
 	})
 	return srv.Run(ctx, httpapi.NewHandler(logger, httpapi.Options{Ready: srv.Ready}))
 }

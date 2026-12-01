@@ -24,8 +24,12 @@ run-payment: ## Run paymentd locally on :8082 (needs `make up`)
 	SAGA_DATABASE_URL=$(PG)/payment?sslmode=disable go run ./cmd/paymentd
 
 .PHONY: test
-test: ## Run unit tests with the race detector
+test: ## Run unit tests with the race detector (PostgreSQL tests skip)
 	go test -race -count=1 ./...
+
+.PHONY: test-db
+test-db: ## Run every test, including the PostgreSQL ones (needs `make up`)
+	SAGA_TEST_DATABASE_URL=$(PG)/orders_test?sslmode=disable go test -race -count=1 ./...
 
 .PHONY: cover
 cover: ## Run tests and print total coverage

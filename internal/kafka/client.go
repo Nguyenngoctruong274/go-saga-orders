@@ -83,6 +83,29 @@ func (c *Client) Publish(ctx context.Context, recs ...message.Record) error {
 	return errors.Join(errs...)
 }
 
+// PublishEach is Publish reporting each record's outcome: errs[i] is the
+// error of recs[i], nil if it was acknowledged. The outbox relay needs to
+// know which records made it.
+func (c *Client) PublishEach(ctx context.Context, recs ...message.Record) []error {
+	errs := make([]error, len(recs))
+	if len(recs) == 0 {
+		return errs
+	}
+	krecs := make([]*kgo.Record, len(recs))
+	index := make(map[*kgo.Record]int, len(recs))
+	for i, r := range recs {
+		krecs[i] = toKgo(r)
+		index[krecs[i]] = i
+	}
+	// Results come back in completion order, not input order.
+	for _, res := range c.cl.ProduceSync(ctx, krecs...) {
+		if res.Err != nil {
+			errs[index[res.Record]] = fmt.Errorf("publish to %s: %w", res.Record.Topic, res.Err)
+		}
+	}
+	return errs
+}
+
 // Ping checks that a broker answers, for readiness probes.
 func (c *Client) Ping(ctx context.Context) error {
 	if err := c.cl.Ping(ctx); err != nil {
