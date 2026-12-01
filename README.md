@@ -22,6 +22,8 @@ to every order.
 [Orchestration](#orchestration) ·
 [Timeouts, retries and dead letters](#timeouts-retries-and-dead-letters) ·
 [Participants](#participants) · [API](#api) ·
+[Orchestration vs choreography](#orchestration-vs-choreography) ·
+[Metrics and alerts](#metrics-and-alerts) ·
 [Configuration](#configuration) · [Roadmap](#roadmap)
 
 Built in public over ten days, one tested increment a day
@@ -39,7 +41,10 @@ and one reply however often Kafka delivers it, proven end to end under
 injected faults (day 6), and timeouts with backoff, compensation of steps
 whose outcome is unknown, and dead-lettered sagas an operator can replay
 (day 7), and the HTTP API: idempotent order placement, each order with its
-saga's timeline, and the operators' saga list, abort and replay (day 8).
+saga's timeline, and the operators' saga list, abort and replay (day 8),
+and a choreography mode running the same participants on events,
+compared with the orchestrator on the same tests, plus Prometheus metrics
+and alert rules checked against what the daemons export (day 9).
 
 ## Why
 
@@ -59,8 +64,9 @@ this repository answers with code and tests:
 - **Crash safety.** State changes and outgoing messages are written in one
   transaction (an outbox), then relayed; a daemon killed between the two
   resumes without losing or duplicating a command.
-- **Choreography compared.** Day 9 runs the same participants in an
-  event-driven choreography and measures what the orchestrator bought.
+- **Choreography compared.** The same participants also run as an
+  event-driven choreography (`SAGA_MODE=choreography`), and the same tests
+  measure what the orchestrator buys.
 - **Visible.** Every order has a saga timeline: steps, attempts, replies,
   compensations, with timestamps; Prometheus metrics and alerts.
 
@@ -78,7 +84,14 @@ flowchart LR
     P --> PDB[(payment DB<br/>authorizations · inbox)]
     I -->|replies| K
     P -->|replies| K
+    M[Prometheus<br/>alerts.yml] -.->|GET /metrics| O
+    M -.-> I
+    M -.-> P
 ```
+
+In choreography mode (`SAGA_MODE=choreography`) the commands and replies
+are replaced by events on one topic, `order.events`, which all three
+services read; see [Orchestration vs choreography](#orchestration-vs-choreography).
 
 Three daemons from one module and one image. They share nothing but
 Kafka: each has its own PostgreSQL database, and every cross-service
@@ -95,20 +108,18 @@ effect is a message.
 | `internal/saga` | Domain: saga definitions, the instance state machine with fenced attempts, deadlines, retries and compensation, and the timeline; no I/O |
 | `internal/message` | Contracts: the versioned JSON envelope, typed payloads, topics and headers, UUIDv7 ids, conversion between saga commands/replies and envelopes; no Kafka dependency |
 | `internal/kafka` | franz-go client: idempotent publishing, topic creation, and a group consumer that keeps order per partition, retries in place, dead-letters and commits only handled records |
-
 | `internal/order` | Orders domain: validation and the total in minor units with overflow checks, the place-order saga definition, the payload of each command, order status from saga state; no I/O |
 | `internal/postgres` | ordersd's storage: embedded migrations, orders, sagas with steps and timeline, optimistic locking, the outbox and its relay transaction |
 | `internal/outbox` | The relay loop: publishes the outbox on wake-up or poll, drains backlogs, backs off on failure, prunes old rows |
 | `internal/testdb` | An isolated PostgreSQL schema per test |
-
-| `internal/orchestrator` | Places orders and applies replies: inbox, row lock, transition and commands in one transaction; the local confirm step; dead-letters what can never apply; sweeps timeouts; lists and replays failed sagas |
-
+| `internal/orchestrator` | Places orders and applies replies: inbox, row lock, transition and commands in one transaction; the local confirm step; dead-letters what can never apply; sweeps timeouts; lists and replays failed sagas; its metrics |
+| `internal/choreography` | The other mode: ordersd announces orders and settles them from events; the participants react to events through reaction tables, with the same handlers and runtime |
+| `internal/metrics` | Counters, gauges read at scrape time, histograms, in the Prometheus text format |
 | `internal/participant` | The participants' runtime: inbox, effect and stored reply in one transaction, the reply published after commit and resent on redelivery; fault injection; the daemon wiring |
 | `internal/inventory` | inventoryd's domain: stock, reservations held and released per order, tombstones for releases that come first |
 | `internal/payment` | paymentd's domain: authorizations per order, declines over a limit, voids and their tombstones |
-| `internal/e2e` | End-to-end tests of the three services over an in-memory Kafka, with and without injected faults |
-
-Still to come: `internal/metrics` (day 9).
+| `internal/e2e` | End-to-end tests of the three services over an in-memory Kafka, in both modes, with and without injected faults, over HTTP, and of the metrics and alert rules |
+| `deploy/prometheus` | Scrape configuration and alert rules |
 
 ## Quick start
 
@@ -282,6 +293,7 @@ Every message, command or reply, is one JSON envelope:
 | `inventory.commands` | ordersd | inventoryd | `inventory.reserve`, `inventory.release` |
 | `payment.commands` | ordersd | paymentd | `payment.authorize`, `payment.void` |
 | `saga.replies` | inventoryd, paymentd | ordersd | `*.reply` |
+| `order.events` | all three, in choreography mode | all three, each with its own group | `order.placed`, `inventory.reserved`, `inventory.rejected`, `payment.authorized`, `payment.declined`, `inventory.released` |
 | `<topic>.dlq` | the consumer of `<topic>` | an operator | records that could never be handled |
 
 Every record is keyed by **saga id**, so all the messages of one saga go
@@ -630,6 +642,96 @@ reserving twice, and found in the saga list; and an order stuck on an
 unreachable paymentd is aborted through the API, its late authorization
 voided and its stock released once paymentd returns.
 
+## Orchestration vs choreography
+
+The same saga can run without anyone driving it. With `SAGA_MODE=choreography`
+(on all three daemons) ordersd writes the order and an `order.placed`
+event in one transaction, and each service reacts to the events it cares
+about and announces what it did, on one topic keyed by order id:
+
+```mermaid
+sequenceDiagram
+    participant O as ordersd
+    participant I as inventoryd
+    participant P as paymentd
+    O->>I: order.placed
+    alt stock available
+        I->>P: inventory.reserved
+        alt payment authorized
+            P->>O: payment.authorized (order confirmed)
+        else declined
+            P->>I: payment.declined
+            I->>O: inventory.released (order rejected)
+        end
+    else not enough stock
+        I->>O: inventory.rejected (order rejected)
+    end
+```
+
+The participants' domains and runtime are unchanged. `internal/choreography`
+holds two reaction tables that map an event onto the command the
+orchestrator would have sent (`order.placed` → `inventory.reserve`) and the
+handler's outcome onto the next event; the command takes the event's id,
+so the participant's inbox admits one reaction per event and a
+redelivered event announces the stored answer again. Events carry the
+order forward (items, amount, currency), since nobody else holds it.
+
+Both modes run the same workload in `TestOrchestrationAndChoreographyAgree`
+and `TestOutageWithoutAnOrchestrator`:
+
+| | Orchestration | Choreography |
+|---|---|---|
+| Outcome of the workload (confirmed, declined, out of stock) | confirmed, rejected, rejected; one unit held | the same |
+| Messages for the three orders | 12 (a command and a reply per step) | 9 (one event per step) |
+| Where the saga's logic lives | `order.Saga`, one definition | two reaction tables in two services, plus ordersd's outcome map |
+| What an operator can see | each order's saga: steps, attempts, timeline | the order's status; the rest is in three services' logs |
+| A participant that never answers | deadline, 3 attempts with backoff, compensation; if the compensation cannot finish either, the saga fails, the order says so and `SagaDeadLettered` pages | nothing notices: the order stays pending with its stock held; the only trace is the consumer retrying (`KafkaHandlerRetrying`) |
+| Abort, replay, `GET /v1/sagas` | yes | no (the routes are not registered) |
+| Adding a step | one line in the definition | a new event and reactions in every service that must hear of it |
+
+The choreography is lighter on the wire and has no central component to
+run, which is why it suits loosely coupled flows where a missing reaction
+is harmless. For this one, money and stock are held between steps, so a
+stuck order has a cost, and the orchestrator's deadlines, timeline and
+operator actions are what make that cost visible and bounded. The
+orchestrator is the default.
+
+## Metrics and alerts
+
+Every daemon serves `GET /metrics` in the Prometheus text format, written
+by `internal/metrics` (about two hundred lines: counters, histograms, and
+gauges read from the database at scrape time) rather than a client
+library, so the daemons keep their two-library dependency list.
+
+| Metric | Type | Labels | From |
+|---|---|---|---|
+| `saga_started_total` | counter | | ordersd |
+| `saga_finished_total` | counter | `state` | ordersd |
+| `saga_duration_seconds` | histogram | `state` | ordersd: start to terminal state |
+| `saga_replies_total` | counter | `step`, `kind`, `outcome` | ordersd: replies applied |
+| `saga_replies_ignored_total` | counter | `reason` (`stale`, `duplicate`) | ordersd |
+| `saga_timeouts_total` | counter | `step`, `kind` | ordersd's sweeper |
+| `saga_operator_actions_total` | counter | `action` (`abort`, `replay`) | ordersd |
+| `saga_failed`, `saga_in_flight` | gauge | | ordersd, from PostgreSQL |
+| `outbox_backlog`, `outbox_oldest_seconds` | gauge | | ordersd, from PostgreSQL |
+| `participant_messages_total` | counter | `type`, `outcome` | inventoryd, paymentd |
+| `participant_duplicates_total` | counter | `type` | inventoryd, paymentd |
+| `participant_injected_faults_total` | counter | `kind` | inventoryd, paymentd |
+| `kafka_handler_retries_total`, `kafka_dead_letters_total` | counter | `topic` | every consumer |
+| `http_requests_total` | counter | `route`, `code` | every daemon; the route is the mux pattern, never the raw path |
+| `http_request_duration_seconds` | histogram | `route` | every daemon |
+| `process_start_time_seconds`, `go_goroutines` | gauge | | every daemon |
+
+`deploy/prometheus/alerts.yml` turns them into alerts, each with what to
+do: `SagaDeadLettered` and `OutboxStalled`, `SagasNotFinishing`,
+`HTTPErrors` and `DaemonDown` page; `SagaTimeoutsHigh`, `SagaSlow`,
+`SagaRejectionsHigh`, `KafkaDeadLetters`, `KafkaHandlerRetrying`,
+`FaultInjectionOn` and `DaemonRestarting` open a ticket.
+`TestAlertsUseExportedMetrics` reads every expression and fails if it
+names a metric no daemon exports, so a renamed metric cannot silently
+disable an alert; `TestMetricsTellWhatHappened` runs three orders and
+reads the story back from the three services' metrics.
+
 ## Configuration
 
 All three daemons read the same variables; each deployment sets its own
@@ -647,6 +749,7 @@ invalid variable at once and exits.
 | `SAGA_PAYMENT_LIMIT_MINOR` | `10000000` | paymentd: authorizations above this amount, in minor units, are declined |
 | `SAGA_FAULT_FAIL_RATE` | `0` | inventoryd, paymentd: chance (0 to below 1) that a command fails on receipt, for chaos runs |
 | `SAGA_FAULT_DROP_REPLY_RATE` | `0` | inventoryd, paymentd: chance that a reply is lost after its effect committed |
+| `SAGA_MODE` | `orchestration` | `orchestration` or `choreography`; all three daemons must agree |
 | `SAGA_ADMIN_TOKEN` | *(empty)* | ordersd: bearer token of the operators' `/v1/sagas` API, at least 32 characters; empty leaves that API out |
 | `SAGA_TIMEOUT_SWEEP` | `1s` | ordersd: how often commands past their deadline are looked for (at least `10ms`) |
 | `SAGA_LOG_LEVEL` | `info` | `debug`, `info`, `warn` or `error` |
@@ -663,7 +766,7 @@ invalid variable at once and exits.
 - [x] **Day 6**: Participants: inventoryd (reserve, release) and paymentd (authorize, void) with inbox deduplication and fault injection; end-to-end happy path and compensation
 - [x] **Day 7**: Timeouts and retries: step deadlines, backoff for retriable replies, timeout triggers compensation, dead-lettered sagas, operator replay
 - [x] **Day 8**: API: `POST /v1/orders`, `GET /v1/orders/{id}` with the saga timeline, `GET /v1/sagas`, abort and replay; end-to-end tests over Kafka and PostgreSQL
-- [ ] **Day 9**: Choreography mode with the same participants; orchestration vs choreography compared; metrics and alerts
+- [x] **Day 9**: Choreography mode with the same participants; orchestration vs choreography compared; metrics and alerts
 - [ ] **Day 10**: Docker stack (three daemons, Redpanda, PostgreSQL, Prometheus), benchmarks, design decisions, v1.0.0
 
 ## Notes
@@ -672,7 +775,9 @@ invalid variable at once and exits.
   franz-go is pinned to the last releases that build with it. The build
   environment of this project cannot reach `golang.org/x`, so `kadm`
   (which imports `golang.org/x/crypto`) is not used: topics are created
-  with a raw `CreateTopics` request through `kmsg`.
+  with a raw `CreateTopics` request through `kmsg`. For the same reason
+  the metrics are written by `internal/metrics` instead of
+  `prometheus/client_golang`.
 
 ## License
 
