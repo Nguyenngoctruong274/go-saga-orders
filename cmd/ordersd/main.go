@@ -14,6 +14,7 @@ import (
 	"github.com/Nguyenngoctruong274/go-saga-orders/internal/httpapi"
 	"github.com/Nguyenngoctruong274/go-saga-orders/internal/kafka"
 	"github.com/Nguyenngoctruong274/go-saga-orders/internal/message"
+	"github.com/Nguyenngoctruong274/go-saga-orders/internal/orchestrator"
 	"github.com/Nguyenngoctruong274/go-saga-orders/internal/outbox"
 	"github.com/Nguyenngoctruong274/go-saga-orders/internal/postgres"
 	"github.com/Nguyenngoctruong274/go-saga-orders/internal/service"
@@ -83,6 +84,33 @@ func run() error {
 		<-relayDone
 		logger.Info("outbox relay stopped")
 	}()
+
+	// The orchestrator applies participants' replies as a member of one
+	// consumer group, so several ordersd instances share the partitions of
+	// saga.replies. It stops with the shutdown signal (in-flight replies
+	// finish and are committed) and before the database closes.
+	orch := orchestrator.New(store, logger)
+	consumer, err := kafka.NewConsumer(kafka.ConsumerOptions{
+		Brokers: cfg.KafkaBrokers, Group: orchestrator.Group, Topics: []string{message.TopicSagaReplies},
+		DeadLetters: kc, Logger: logger,
+	}, orch.HandleReply)
+	if err != nil {
+		return err
+	}
+	consumerDone := make(chan struct{})
+	go func() {
+		defer close(consumerDone)
+		if err := consumer.Run(ctx); err != nil {
+			logger.Error("reply consumer stopped", slog.Any("error", err))
+		}
+	}()
+	defer func() {
+		<-consumerDone
+		logger.Info("reply consumer stopped")
+	}()
+	// Inbox entries are kept a week, well beyond the retention of
+	// saga.replies, so no reply can be replayed after its entry is gone.
+	go orch.PruneInbox(ctx, 7*24*time.Hour, time.Hour)
 
 	srv := service.New(logger, service.Options{
 		Addr:            cfg.HTTPAddr,
