@@ -86,6 +86,7 @@ func TestMisuseIsCaughtAtTheCallSite(t *testing.T) {
 		"unsorted buckets":  func(r *Registry) { r.Histogram("h", "x", []float64{2, 1}) },
 		"duplicate bucket":  func(r *Registry) { r.Histogram("h", "x", []float64{1, 1}) },
 		"infinite bucket":   func(r *Registry) { r.Histogram("h", "x", []float64{1, math.Inf(1)}) },
+		"too many labels":   func(r *Registry) { r.Counter("x_total", "x", "a", "b", "c", "d", "e") },
 	} {
 		t.Run(name, func(t *testing.T) {
 			defer func() {

@@ -18,7 +18,7 @@ import (
 
 // records counts what was written to topics, waiting until nothing new
 // has arrived for quiet.
-func (s *system) records(t *testing.T, quiet time.Duration, topics ...string) map[string]int {
+func (s *system) records(t testing.TB, quiet time.Duration, topics ...string) map[string]int {
 	t.Helper()
 	cl, err := kgo.NewClient(kgo.SeedBrokers(s.brokers...), kgo.ConsumeTopics(topics...),
 		kgo.ConsumeResetOffset(kgo.NewOffset().AtStart()))

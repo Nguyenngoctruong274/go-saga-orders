@@ -57,6 +57,9 @@ func (r *Registry) add(m writer, labels []string) {
 	if !metricName.MatchString(m.name()) {
 		panic(fmt.Sprintf("metrics: invalid metric name %q", m.name()))
 	}
+	if len(labels) > maxLabels {
+		panic(fmt.Sprintf("metrics: %s: at most %d labels", m.name(), maxLabels))
+	}
 	for _, l := range labels {
 		if !labelName.MatchString(l) || strings.HasPrefix(l, "__") || l == "le" {
 			panic(fmt.Sprintf("metrics: %s: invalid label name %q", m.name(), l))
@@ -121,15 +124,21 @@ type series struct {
 	count  uint64
 }
 
+// maxLabels bounds the labels of one metric. The series are keyed by an
+// array of that size, so finding one allocates nothing.
+const maxLabels = 4
+
+type seriesKey [maxLabels]string
+
 type vec struct {
 	nm, help string
 	labels   []string
 	mu       sync.Mutex
-	series   map[string]*series
+	series   map[seriesKey]*series
 }
 
 func newVec(name, help string, labels []string) *vec {
-	return &vec{nm: name, help: help, labels: labels, series: map[string]*series{}}
+	return &vec{nm: name, help: help, labels: labels, series: map[seriesKey]*series{}}
 }
 
 // get returns the series for values, creating it. It panics on a wrong
@@ -138,7 +147,8 @@ func (v *vec) get(values []string, buckets int) *series {
 	if len(values) != len(v.labels) {
 		panic(fmt.Sprintf("metrics: %s takes %d label values, got %d", v.nm, len(v.labels), len(values)))
 	}
-	key := strings.Join(values, "\xff")
+	var key seriesKey
+	copy(key[:], values)
 	s, ok := v.series[key]
 	if !ok {
 		s = &series{values: slices.Clone(values)}
@@ -155,7 +165,7 @@ func (v *vec) sorted() []*series {
 	for _, s := range v.series {
 		out = append(out, s)
 	}
-	sort.Slice(out, func(i, j int) bool { return strings.Join(out[i].values, "\xff") < strings.Join(out[j].values, "\xff") })
+	sort.Slice(out, func(i, j int) bool { return slices.Compare(out[i].values, out[j].values) < 0 })
 	return out
 }
 
@@ -187,13 +197,14 @@ func labelPairs(names, values []string, extra ...string) string {
 	return b.String()
 }
 
-func escapeValue(s string) string {
-	return strings.NewReplacer(`\`, `\\`, "\n", `\n`, `"`, `\"`).Replace(s)
-}
+var (
+	valueEscaper = strings.NewReplacer(`\`, `\\`, "\n", `\n`, `"`, `\"`)
+	helpEscaper  = strings.NewReplacer(`\`, `\\`, "\n", `\n`)
+)
 
-func escapeHelp(s string) string {
-	return strings.NewReplacer(`\`, `\\`, "\n", `\n`).Replace(s)
-}
+func escapeValue(s string) string { return valueEscaper.Replace(s) }
+
+func escapeHelp(s string) string { return helpEscaper.Replace(s) }
 
 func formatFloat(f float64) string {
 	switch {

@@ -35,8 +35,9 @@ const paymentLimit = 1_000_000
 
 // system is the three services wired as their main functions wire them.
 type system struct {
-	orders *postgres.Store
-	orch   *orchestrator.Orchestrator
+	orders   *postgres.Store
+	ordersDB *sql.DB
+	orch     *orchestrator.Orchestrator
 	// choreo is ordersd in choreography mode; orch is then unused.
 	choreo      *choreography.Orders
 	brokers     []string
@@ -53,13 +54,13 @@ type system struct {
 
 func (s *system) now() time.Time { return time.Now().UTC().Add(time.Duration(s.skew.Load())) }
 
-func start(t *testing.T, stock map[string]int) *system {
+func start(t testing.TB, stock map[string]int) *system {
 	t.Helper()
 	return startIn(t, config.Orchestration, stock)
 }
 
 // startIn wires the three services in mode, as their daemons do.
-func startIn(t *testing.T, mode config.Mode, stock map[string]int) *system {
+func startIn(t testing.TB, mode config.Mode, stock map[string]int) *system {
 	t.Helper()
 	cluster, err := kfake.NewCluster(kfake.NumBrokers(1))
 	if err != nil {
@@ -86,7 +87,8 @@ func startIn(t *testing.T, mode config.Mode, stock map[string]int) *system {
 	}
 	// ordersd
 	var relay *outbox.Relay
-	s.orders = postgres.NewStore(testdb.New(t, postgres.Migrate), postgres.OnOutbox(func() { relay.Wake() }))
+	s.ordersDB = testdb.New(t, postgres.Migrate)
+	s.orders = postgres.NewStore(s.ordersDB, postgres.OnOutbox(func() { relay.Wake() }))
 	relay = outbox.New(s.orders, ordersKafka, quiet, outbox.Options{Interval: 20 * time.Millisecond})
 	s.orch = orchestrator.New(s.orders, quiet, orchestrator.WithClock(s.now),
 		orchestrator.WithMetrics(orchestrator.NewMetrics(s.ordersMetrics, s.orders)))
@@ -127,7 +129,7 @@ func startIn(t *testing.T, mode config.Mode, stock map[string]int) *system {
 	return s
 }
 
-func consume(t *testing.T, brokers []string, dl *kafka.Client, group, topic string, h kafka.Handler, reg *metrics.Registry) {
+func consume(t testing.TB, brokers []string, dl *kafka.Client, group, topic string, h kafka.Handler, reg *metrics.Registry) {
 	t.Helper()
 	opts := kafka.ConsumerOptions{
 		Brokers: brokers, Group: group, Topics: []string{topic}, DeadLetters: dl, Logger: quiet,
@@ -141,7 +143,7 @@ func consume(t *testing.T, brokers []string, dl *kafka.Client, group, topic stri
 	background(t, c.Run)
 }
 
-func background(t *testing.T, run func(context.Context) error) {
+func background(t testing.TB, run func(context.Context) error) {
 	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
@@ -155,7 +157,7 @@ func background(t *testing.T, run func(context.Context) error) {
 	})
 }
 
-func (s *system) place(t *testing.T, customer string, items ...order.Item) order.Order {
+func (s *system) place(t testing.TB, customer string, items ...order.Item) order.Order {
 	t.Helper()
 	spec := order.Spec{CustomerID: customer, Currency: "VND", Items: items}
 	var (
@@ -200,7 +202,7 @@ func (s *system) settled(t *testing.T, id string) (order.Status, *saga.Saga) {
 	}
 }
 
-func (s *system) stock(t *testing.T, sku string) inventory.Level {
+func (s *system) stock(t testing.TB, sku string) inventory.Level {
 	t.Helper()
 	l, err := inventory.Levels(context.Background(), s.inventoryDB)
 	if err != nil {

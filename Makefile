@@ -51,3 +51,11 @@ up: ## Start local dependencies (PostgreSQL, Redpanda)
 .PHONY: down
 down: ## Stop everything and drop the volumes
 	docker compose down -v
+
+.PHONY: bench
+bench: ## Run the in-memory benchmarks (saga, messages, metrics)
+	go test -run '^$$' -bench . -benchmem ./internal/saga ./internal/message ./internal/metrics
+
+.PHONY: bench-e2e
+bench-e2e: ## Run the end-to-end benchmarks, both modes (needs `make up`)
+	SAGA_TEST_DATABASE_URL=$(PG)/orders_test?sslmode=disable go test -run '^$$' -bench . -benchtime 500x ./internal/e2e
