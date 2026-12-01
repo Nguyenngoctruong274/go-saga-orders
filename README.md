@@ -18,6 +18,7 @@ to every order.
 **Contents:** [Why](#why) · [Architecture](#architecture) ·
 [Run it](#quick-start) · [Saga lifecycle](#saga-lifecycle) ·
 [Messages and Kafka](#messages-and-kafka) ·
+[Storage and the outbox](#storage-and-the-outbox) ·
 [Configuration](#configuration) · [Roadmap](#roadmap)
 
 Built in public over ten days, one tested increment a day
@@ -25,7 +26,9 @@ Built in public over ten days, one tested increment a day
 machine with fenced attempts, deadlines and compensation (day 2), and the
 message contracts with a Kafka client that keeps per-saga order, retries
 in place, dead-letters poison records and commits only what it handled,
-tested against an in-memory Kafka (day 3).
+tested against an in-memory Kafka (day 3), and ordersd's storage: orders,
+sagas and an outbox written in one transaction with optimistic locking,
+relayed to Kafka by a single leader in per-saga order (day 4).
 
 ## Why
 
@@ -82,8 +85,12 @@ effect is a message.
 | `internal/message` | Contracts: the versioned JSON envelope, typed payloads, topics and headers, UUIDv7 ids, conversion between saga commands/replies and envelopes; no Kafka dependency |
 | `internal/kafka` | franz-go client: idempotent publishing, topic creation, and a group consumer that keeps order per partition, retries in place, dead-letters and commits only handled records |
 
-Packages still to come, by roadmap day: `internal/postgres`
-and `internal/outbox` (day 4), `internal/orchestrator` (day 5),
+| `internal/order` | Orders domain: validation and the total in minor units with overflow checks, the place-order saga definition, the payload of each command, order status from saga state; no I/O |
+| `internal/postgres` | ordersd's storage: embedded migrations, orders, sagas with steps and timeline, optimistic locking, the outbox and its relay transaction |
+| `internal/outbox` | The relay loop: publishes the outbox on wake-up or poll, drains backlogs, backs off on failure, prunes old rows |
+| `internal/testdb` | An isolated PostgreSQL schema per test |
+
+Packages still to come, by roadmap day: `internal/orchestrator` (day 5),
 `internal/participant` (day 6), `internal/metrics` (day 9).
 
 ## Quick start
@@ -98,7 +105,8 @@ curl -s localhost:8080/healthz   # {"status":"ok"}
 curl -s localhost:8080/readyz    # {"status":"ready"}
 ```
 
-`make test` runs the unit tests with the race detector; `make lint` runs
+`make test` runs the unit tests with the race detector (PostgreSQL tests
+skip); `make test-db` runs them all against the compose PostgreSQL; `make lint` runs
 golangci-lint; `make build` puts the three binaries in `bin/`. The Docker
 image holds all three daemons; pick one with the entrypoint
 (`docker run --entrypoint /paymentd ...`).
@@ -288,6 +296,74 @@ everything; a member stopped mid-record handing that record, and only
 that one, to its successor. Making the consumer commit everything it
 polled, or skip failed records, makes two of them fail.
 
+## Storage and the outbox
+
+`ordersd` owns one PostgreSQL database (the participants will have their
+own). Its schema is one migration, applied at start under an advisory
+lock:
+
+| Table | Holds |
+|---|---|
+| `orders` | The order: customer, items, total in minor units, currency, status (`pending`, `confirmed`, `rejected`, `failed`) |
+| `sagas` | One row per saga: state, the step in flight, version, reason, deadline of the command in flight (indexed for the timeout sweeper of day 7); unique per (definition, order) |
+| `saga_steps` | Each step's status, attempt (the fencing token), tries, deadline, last reason |
+| `saga_events` | The timeline, append-only, numbered per saga |
+| `outbox` | Records to publish: topic, key, value, headers; `published_at` once relayed |
+
+The CHECK constraints restate the domain: a running or compensating saga
+has exactly one step in flight and a deadline, a finished one has
+neither; a step is in flight exactly when it has a deadline; amounts are
+positive, currencies ISO 4217. A bug in a query cannot store a saga the
+state machine would never produce.
+
+**One transaction per decision.** Placing an order writes the order, the
+saga (started), its steps, its first timeline events and the
+`inventory.reserve` command to the outbox together: either all of it
+exists or none of it. Every later transition (`SaveSaga`) updates the
+saga and its steps, appends the new timeline entries, queues the commands
+it decided and, when the saga finishes, sets the order's status, again in
+one transaction.
+
+**Optimistic locking.** A transition names the version it read; the
+`UPDATE ... WHERE version = $read` matches nothing if someone else saved
+first, and the whole transaction is refused with `ErrConflict`, commands
+included. Two replies racing for one saga cannot both apply:
+`TestConcurrentSavesExactlyOneWins` has 12 writers decide from the same
+read and checks that exactly one wins and only its command is queued.
+The timeline is append-only: a saga whose timeline is shorter than what
+is stored is refused rather than written back.
+
+**The relay.** The outbox is published by `internal/outbox`:
+
+- **One relay at a time.** Each round takes a transaction-scoped advisory
+  lock with `pg_try_advisory_xact_lock`; an instance that does not get it
+  publishes nothing and tries again later. With two relays, one could
+  send a saga's second command while the other still held its first.
+- **In order, and never out of order on failure.** Rows go out in id
+  order. If a row fails, the later rows of the same saga are not marked
+  even if Kafka took them: they go out again after the failed one on the
+  next round. A saga's messages may be duplicated, never reordered;
+  consumers drop duplicates by message id (the inbox of day 5). Other
+  sagas are not held back.
+- **Fast without polling hard.** The store calls `Wake` after every commit
+  that queued records, so an order's reservation leaves within
+  milliseconds; the 200 ms poll only picks up rows written by other
+  instances. Full batches are followed at once by the next; a failed
+  round backs off, doubling up to 5 s, and a wake-up does not cut the
+  backoff short.
+- **Pruned, not lost.** Published rows are kept 24 hours for inspection,
+  then deleted; unpublished rows are never pruned, however old.
+
+Tested against a real PostgreSQL: atomic creation (an outbox row the
+database refuses leaves no order and no saga behind), the order statuses
+for each way a saga ends, the CHECK constraints refusing ten impossible
+rows, the relay's order with and without a failing record, a second relay
+giving up at once while the first holds the lock, pruning; and end to
+end, orders placed in PostgreSQL reaching an in-memory Kafka through the
+relay with an hour-long poll interval, so only the wake-up can have sent
+them. Removing the version check, the advisory lock or the per-saga hold
+on failure each makes a test fail.
+
 ## Configuration
 
 All three daemons read the same variables; each deployment sets its own
@@ -310,7 +386,7 @@ invalid variable at once and exits.
 - [x] **Day 1**: Scaffold: three daemons, config, probes, slog, graceful shutdown, Docker, compose with PostgreSQL and Redpanda, CI
 - [x] **Day 2**: Saga domain: steps with action and compensation, state machine with fenced transitions, deadlines; fuzzing
 - [x] **Day 3**: Message contracts: versioned JSON envelopes with saga, correlation and causation ids; topics and headers; Kafka client over franz-go, tested against an in-memory broker
-- [ ] **Day 4**: Schema and store: orders, sagas, steps, outbox; saga creation and step transitions in one transaction; outbox relay to Kafka, ordered per saga
+- [x] **Day 4**: Schema and store: orders, sagas, steps, outbox; saga creation and step transitions in one transaction; outbox relay to Kafka, ordered per saga
 - [ ] **Day 5**: Orchestrator: consume replies, advance or compensate, inbox for idempotent replies, recovery of in-flight sagas after a crash
 - [ ] **Day 6**: Participants: inventoryd (reserve, release) and paymentd (authorize, void) with inbox deduplication and fault injection; end-to-end happy path and compensation
 - [ ] **Day 7**: Timeouts and retries: step deadlines, backoff for retriable replies, timeout triggers compensation, dead-lettered sagas, operator replay
