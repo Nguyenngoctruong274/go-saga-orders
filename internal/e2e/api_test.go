@@ -23,7 +23,7 @@ type client struct {
 
 func (s *system) api(t *testing.T) *client {
 	t.Helper()
-	srv := httptest.NewServer(httpapi.NewHandler(quiet, httpapi.Options{Orders: s.orch, AdminToken: adminToken}))
+	srv := httptest.NewServer(httpapi.NewHandler(quiet, httpapi.Options{Orders: s.orch, AdminToken: adminToken, Metrics: s.ordersMetrics}))
 	t.Cleanup(srv.Close)
 	return &client{t: t, url: srv.URL}
 }

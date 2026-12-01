@@ -9,7 +9,10 @@ import (
 	"encoding/json"
 	"log/slog"
 	"net/http"
+	"strconv"
 	"time"
+
+	"github.com/Nguyenngoctruong274/go-saga-orders/internal/metrics"
 )
 
 // RequestIDHeader carries the request id in and out of the service.
@@ -26,12 +29,18 @@ type Options struct {
 	// AdminToken guards the operators' /v1/sagas routes, sent as a bearer
 	// token; empty leaves those routes out.
 	AdminToken string
+	// Metrics, when set, is served on GET /metrics, and requests are
+	// counted in it by route and status.
+	Metrics *metrics.Registry
 }
 
 type api struct {
 	logger *slog.Logger
 	ready  func(context.Context) error
 	orders Orders
+
+	requests *metrics.Counter
+	latency  *metrics.Histogram
 }
 
 // NewHandler returns the root handler of a daemon.
@@ -46,6 +55,12 @@ func NewHandler(logger *slog.Logger, opts Options) http.Handler {
 	mux.HandleFunc("GET /readyz", a.readyz)
 	if opts.Orders != nil {
 		a.routes(mux, opts.Orders, opts.AdminToken)
+	}
+	if opts.Metrics != nil {
+		a.requests = opts.Metrics.Counter("http_requests_total", "HTTP requests, by route pattern and status code.", "route", "code")
+		a.latency = opts.Metrics.Histogram("http_request_duration_seconds", "HTTP request latency, by route pattern.",
+			metrics.DurationBuckets, "route")
+		mux.Handle("GET /metrics", opts.Metrics)
 	}
 	return a.withRequestID(a.logRequests(mux))
 }
@@ -109,6 +124,16 @@ func (a *api) logRequests(next http.Handler) http.Handler {
 		start := time.Now()
 		rec := &statusRecorder{ResponseWriter: w, status: http.StatusOK}
 		next.ServeHTTP(rec, r)
+		if a.requests != nil {
+			// The mux records the pattern it matched on r; the label is the
+			// pattern, never the raw path, so ids do not explode the series.
+			route := r.Pattern
+			if route == "" {
+				route = "unmatched"
+			}
+			a.requests.Inc(route, strconv.Itoa(rec.status))
+			a.latency.Observe(time.Since(start).Seconds(), route)
+		}
 		a.logger.DebugContext(r.Context(), "request",
 			slog.String("request_id", RequestID(r.Context())),
 			slog.String("method", r.Method), slog.String("path", r.URL.Path),

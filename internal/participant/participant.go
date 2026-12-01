@@ -80,6 +80,8 @@ type Runtime struct {
 
 	faultsMu sync.Mutex
 	faults   Faults
+
+	metrics *runtimeMetrics
 }
 
 // New returns a Runtime for the service named source, with one handler
@@ -130,40 +132,74 @@ func (r *Runtime) HandleCommand(ctx context.Context, rec message.Record) error {
 	if !ok {
 		return kafka.Permanent(fmt.Errorf("%s does not handle %q", r.source, cmd.Type))
 	}
+	return r.Handle(ctx, cmd, h, r.reply)
+}
+
+// Respond builds the record that answers cmd with res: a reply to the
+// orchestrator, or (in a choreography) the event the outcome leads to. A
+// record without a topic publishes nothing. An error rolls the handler's
+// transaction back and the message is retried.
+type Respond func(cmd message.Envelope, res Result) (message.Record, error)
+
+// reply answers a command on saga.replies.
+func (r *Runtime) reply(cmd message.Envelope, res Result) (message.Record, error) {
+	var payload message.Payload
+	if res.Outcome == saga.OutcomeSucceeded && res.Reference != "" {
+		payload = message.ResultPayload{Reference: res.Reference}
+	}
+	env, err := message.NewReply(cmd, r.source, res.Outcome, res.Reason, payload, r.now())
+	if err != nil {
+		return message.Record{}, err
+	}
+	return message.Encode(message.TopicSagaReplies, env)
+}
+
+// Handle runs h for cmd once per message id and publishes what respond
+// builds from the result, after the commit; a redelivered cmd publishes
+// the stored record again. Faults and metrics apply here, so commands
+// and reactions to events get the same guarantees.
+func (r *Runtime) Handle(ctx context.Context, cmd message.Envelope, h Handler, respond Respond) error {
 	log := r.logger.With(slog.String("message_id", cmd.ID), slog.String("type", cmd.Type),
 		slog.String("saga_id", cmd.SagaID), slog.Int("attempt", cmd.Attempt))
 
 	before, drop := r.faultRates()
 	if r.roll(before) {
+		r.metrics.fault("fail_on_receipt")
 		return fmt.Errorf("%w: failed on receipt", ErrInjected)
 	}
 
-	reply, duplicate, err := r.process(ctx, cmd, h)
+	out, res, duplicate, err := r.process(ctx, cmd, h, respond)
 	if err != nil {
 		return err
 	}
 	if duplicate {
-		log.InfoContext(ctx, "duplicate command; publishing the stored reply again")
+		log.InfoContext(ctx, "duplicate; publishing the stored answer again")
 	} else if r.roll(drop) {
+		r.metrics.fault("drop_reply")
 		return fmt.Errorf("%w: reply dropped after commit", ErrInjected)
 	}
-	if err := r.pub.Publish(ctx, reply); err != nil {
-		// The command is redelivered, found in the inbox, and its stored
-		// reply published again.
-		return fmt.Errorf("publish reply to %s: %w", cmd.ID, err)
+	if out.Topic != "" {
+		if err := r.pub.Publish(ctx, out); err != nil {
+			// The message is redelivered, found in the inbox, and its stored
+			// answer published again.
+			return fmt.Errorf("publish answer to %s: %w", cmd.ID, err)
+		}
 	}
-	if !duplicate {
-		log.InfoContext(ctx, "command handled")
+	if duplicate {
+		r.metrics.duplicate(cmd.Type)
+	} else {
+		r.metrics.handled(cmd.Type, res.Outcome)
+		log.InfoContext(ctx, "handled", slog.String("outcome", string(res.Outcome)))
 	}
 	return nil
 }
 
-// process runs h for cmd once and returns the reply to publish: the new
+// process runs h for cmd once and returns the record to publish: the new
 // one, or the one stored the first time if cmd was seen before.
-func (r *Runtime) process(ctx context.Context, cmd message.Envelope, h Handler) (message.Record, bool, error) {
+func (r *Runtime) process(ctx context.Context, cmd message.Envelope, h Handler, respond Respond) (message.Record, Result, bool, error) {
 	tx, err := r.db.BeginTx(ctx, nil)
 	if err != nil {
-		return message.Record{}, false, fmt.Errorf("begin: %w", err)
+		return message.Record{}, Result{}, false, fmt.Errorf("begin: %w", err)
 	}
 	defer func() { _ = tx.Rollback() }()
 
@@ -171,51 +207,53 @@ func (r *Runtime) process(ctx context.Context, cmd message.Envelope, h Handler) 
 		INSERT INTO inbox (message_id, command, saga_id) VALUES ($1, $2, $3) ON CONFLICT (message_id) DO NOTHING`,
 		cmd.ID, cmd.Type, cmd.SagaID)
 	if err != nil {
-		return message.Record{}, false, fmt.Errorf("inbox: %w", err)
+		return message.Record{}, Result{}, false, fmt.Errorf("inbox: %w", err)
 	}
 	if n, _ := res.RowsAffected(); n == 0 {
 		rec, err := storedReply(ctx, tx, cmd.ID)
-		return rec, true, err
+		return rec, Result{}, true, err
 	}
 
 	result, err := h(ctx, tx, cmd)
 	if err != nil {
-		return message.Record{}, false, fmt.Errorf("%s: %w", cmd.Type, err)
+		return message.Record{}, Result{}, false, fmt.Errorf("%s: %w", cmd.Type, err)
 	}
-	var payload message.Payload
-	if result.Outcome == saga.OutcomeSucceeded && result.Reference != "" {
-		payload = message.ResultPayload{Reference: result.Reference}
-	}
-	env, err := message.NewReply(cmd, r.source, result.Outcome, result.Reason, payload, r.now())
+	rec, err := respond(cmd, result)
 	if err != nil {
-		return message.Record{}, false, err
+		return message.Record{}, Result{}, false, err
 	}
-	rec, err := message.Encode(message.TopicSagaReplies, env)
-	if err != nil {
-		return message.Record{}, false, err
-	}
-	headers, err := json.Marshal(rec.Headers)
-	if err != nil {
-		return message.Record{}, false, err
+	var key, value, headers []byte
+	if rec.Topic != "" {
+		if headers, err = json.Marshal(rec.Headers); err != nil {
+			return message.Record{}, Result{}, false, err
+		}
+		key, value = rec.Key, rec.Value
 	}
 	if _, err := tx.ExecContext(ctx, `
-		UPDATE inbox SET outcome = $2, reply_key = $3, reply_value = $4, reply_headers = $5 WHERE message_id = $1`,
-		cmd.ID, string(result.Outcome), rec.Key, rec.Value, headers); err != nil {
-		return message.Record{}, false, fmt.Errorf("store reply: %w", err)
+		UPDATE inbox SET outcome = $2, reply_topic = $3, reply_key = $4, reply_value = $5, reply_headers = $6 WHERE message_id = $1`,
+		cmd.ID, string(result.Outcome), rec.Topic, key, value, headers); err != nil {
+		return message.Record{}, Result{}, false, fmt.Errorf("store reply: %w", err)
 	}
 	if err := tx.Commit(); err != nil {
-		return message.Record{}, false, fmt.Errorf("commit: %w", err)
+		return message.Record{}, Result{}, false, fmt.Errorf("commit: %w", err)
 	}
-	return rec, false, nil
+	return rec, result, false, nil
 }
 
+// storedReply returns what was published for message id the first time;
+// a record without a topic if nothing was.
 func storedReply(ctx context.Context, tx *sql.Tx, id string) (message.Record, error) {
-	rec := message.Record{Topic: message.TopicSagaReplies}
-	var headers []byte
-	err := tx.QueryRowContext(ctx, `SELECT reply_key, reply_value, reply_headers FROM inbox WHERE message_id = $1`, id).
-		Scan(&rec.Key, &rec.Value, &headers)
+	var (
+		rec     message.Record
+		headers []byte
+	)
+	err := tx.QueryRowContext(ctx, `SELECT reply_topic, reply_key, reply_value, reply_headers FROM inbox WHERE message_id = $1`, id).
+		Scan(&rec.Topic, &rec.Key, &rec.Value, &headers)
 	if err != nil {
 		return rec, fmt.Errorf("stored reply of %s: %w", id, err)
+	}
+	if rec.Topic == "" {
+		return message.Record{}, nil
 	}
 	if err := json.Unmarshal(headers, &rec.Headers); err != nil {
 		return rec, fmt.Errorf("stored reply of %s: %w", id, err)

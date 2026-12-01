@@ -16,6 +16,7 @@ import (
 	"github.com/Nguyenngoctruong274/go-saga-orders/internal/inventory"
 	"github.com/Nguyenngoctruong274/go-saga-orders/internal/kafka"
 	"github.com/Nguyenngoctruong274/go-saga-orders/internal/message"
+	"github.com/Nguyenngoctruong274/go-saga-orders/internal/metrics"
 	"github.com/Nguyenngoctruong274/go-saga-orders/internal/orchestrator"
 	"github.com/Nguyenngoctruong274/go-saga-orders/internal/order"
 	"github.com/Nguyenngoctruong274/go-saga-orders/internal/outbox"
@@ -38,6 +39,8 @@ type system struct {
 	paymentDB   *sql.DB
 	inventory   *participant.Runtime
 	payment     *participant.Runtime
+	// Each service's metrics, wired as its daemon wires them.
+	ordersMetrics, inventoryMetrics, paymentMetrics *metrics.Registry
 	// skew is added to ordersd's clock, so a test can jump past deadlines
 	// instead of waiting for them.
 	skew atomic.Int64
@@ -66,14 +69,18 @@ func start(t *testing.T, stock map[string]int) *system {
 		t.Fatal(err)
 	}
 
-	s := &system{}
+	s := &system{ordersMetrics: metrics.NewRegistry(nil), inventoryMetrics: metrics.NewRegistry(nil), paymentMetrics: metrics.NewRegistry(nil)}
+	for _, reg := range []*metrics.Registry{s.ordersMetrics, s.inventoryMetrics, s.paymentMetrics} {
+		metrics.RegisterProcess(reg, time.Now())
+	}
 	// ordersd
 	var relay *outbox.Relay
 	s.orders = postgres.NewStore(testdb.New(t, postgres.Migrate), postgres.OnOutbox(func() { relay.Wake() }))
 	relay = outbox.New(s.orders, ordersKafka, quiet, outbox.Options{Interval: 20 * time.Millisecond})
-	s.orch = orchestrator.New(s.orders, quiet, orchestrator.WithClock(s.now))
+	s.orch = orchestrator.New(s.orders, quiet, orchestrator.WithClock(s.now),
+		orchestrator.WithMetrics(orchestrator.NewMetrics(s.ordersMetrics, s.orders)))
 	background(t, relay.Run)
-	consume(t, brokers, ordersKafka, orchestrator.Group, message.TopicSagaReplies, s.orch.HandleReply)
+	consume(t, brokers, ordersKafka, orchestrator.Group, message.TopicSagaReplies, s.orch.HandleReply, s.ordersMetrics)
 
 	// inventoryd
 	s.inventoryDB = testdb.New(t, inventory.Migrate)
@@ -82,22 +89,26 @@ func start(t *testing.T, stock map[string]int) *system {
 	}
 	invKafka := client()
 	s.inventory = participant.New(s.inventoryDB, invKafka, "inventoryd", inventory.Handlers(), quiet)
-	consume(t, brokers, invKafka, "inventoryd", message.TopicInventoryCommands, s.inventory.HandleCommand)
+	s.inventory.Instrument(s.inventoryMetrics)
+	consume(t, brokers, invKafka, "inventoryd", message.TopicInventoryCommands, s.inventory.HandleCommand, s.inventoryMetrics)
 
 	// paymentd
 	s.paymentDB = testdb.New(t, payment.Migrate)
 	payKafka := client()
 	s.payment = participant.New(s.paymentDB, payKafka, "paymentd", payment.Handlers(paymentLimit), quiet)
-	consume(t, brokers, payKafka, "paymentd", message.TopicPaymentCommands, s.payment.HandleCommand)
+	s.payment.Instrument(s.paymentMetrics)
+	consume(t, brokers, payKafka, "paymentd", message.TopicPaymentCommands, s.payment.HandleCommand, s.paymentMetrics)
 	return s
 }
 
-func consume(t *testing.T, brokers []string, dl *kafka.Client, group, topic string, h kafka.Handler) {
+func consume(t *testing.T, brokers []string, dl *kafka.Client, group, topic string, h kafka.Handler, reg *metrics.Registry) {
 	t.Helper()
-	c, err := kafka.NewConsumer(kafka.ConsumerOptions{
+	opts := kafka.ConsumerOptions{
 		Brokers: brokers, Group: group, Topics: []string{topic}, DeadLetters: dl, Logger: quiet,
 		RetryBase: 2 * time.Millisecond, RetryMax: 10 * time.Millisecond,
-	}, h)
+	}
+	kafka.Instrument(reg, &opts)
+	c, err := kafka.NewConsumer(opts, h)
 	if err != nil {
 		t.Fatal(err)
 	}

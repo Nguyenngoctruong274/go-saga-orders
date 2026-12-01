@@ -40,9 +40,10 @@ type Store interface {
 
 // Orchestrator places orders and applies replies.
 type Orchestrator struct {
-	store  Store
-	logger *slog.Logger
-	now    func() time.Time
+	store   Store
+	logger  *slog.Logger
+	now     func() time.Time
+	metrics *Metrics
 }
 
 // Option configures an Orchestrator.
@@ -112,6 +113,7 @@ func (o *Orchestrator) PlaceOrder(ctx context.Context, spec order.Spec) (Placed,
 		}
 		return Placed{}, err
 	}
+	o.metrics.placed()
 	o.logger.InfoContext(ctx, "order placed", slog.String("order_id", ord.ID), slog.String("saga_id", sg.ID),
 		slog.Int64("amount_minor", ord.AmountMinor), slog.String("currency", ord.Currency))
 	return Placed{Order: ord, Saga: sg}, nil
@@ -170,19 +172,27 @@ func (o *Orchestrator) Abort(ctx context.Context, sagaID, reason string) (*saga.
 	if reason == "" {
 		return nil, errors.New("abort: a reason is required")
 	}
-	var aborted *saga.Saga
+	var (
+		aborted *saga.Saga
+		mv      moved
+	)
 	err := o.store.UpdateSaga(ctx, sagaID, func(sg *saga.Saga, ord order.Order) ([]message.Record, error) {
 		now := o.now()
+		before := sg.State
 		next, err := sg.Abort(reason, now)
 		if err != nil {
 			return nil, fmt.Errorf("%w: %w", ErrNotAbortable, err)
 		}
 		aborted = sg
-		return o.follow(sg, ord, next, "", now)
+		out, err := o.follow(sg, ord, next, "", now)
+		mv = moved{before: before, after: sg.State, created: sg.CreatedAt, at: now}
+		return out, err
 	})
 	if err != nil {
 		return nil, fmt.Errorf("abort saga %s: %w", sagaID, err)
 	}
+	o.metrics.operatorAction("abort")
+	o.metrics.transition(mv)
 	o.logger.WarnContext(ctx, "saga aborted", slog.String("saga_id", sagaID),
 		slog.String("order_id", aborted.Subject), slog.String("reason", reason))
 	return aborted, nil
@@ -204,6 +214,11 @@ func (o *Orchestrator) HandleReply(ctx context.Context, rec message.Record) erro
 	log := o.logger.With(slog.String("saga_id", env.SagaID), slog.String("message_id", env.ID),
 		slog.String("step", env.Step), slog.Int("attempt", env.Attempt), slog.String("outcome", env.Outcome))
 
+	var (
+		mv      moved
+		applied bool
+		kind    saga.CommandKind
+	)
 	err = o.store.ProcessReply(ctx, env.ID, env.SagaID, func(sg *saga.Saga, ord order.Order) ([]message.Record, error) {
 		now := o.now()
 		before := sg.State
@@ -226,14 +241,26 @@ func (o *Orchestrator) HandleReply(ctx context.Context, rec message.Record) erro
 		if err != nil {
 			return nil, err
 		}
+		applied, mv = true, moved{before: before, after: sg.State, created: sg.CreatedAt, at: now}
+		kind = saga.KindAction
+		if before == saga.StateCompensating {
+			kind = saga.KindCompensate
+		}
 		log.InfoContext(ctx, "saga moved", slog.String("from", string(before)), slog.String("to", string(sg.State)),
 			slog.Int("commands", len(out)))
 		return out, nil
 	})
 	switch {
 	case err == nil:
+		if applied {
+			o.metrics.reply(r.Step, kind, r.Outcome)
+			o.metrics.transition(mv)
+		} else {
+			o.metrics.ignore("stale")
+		}
 		return nil
 	case errors.Is(err, postgres.ErrDuplicate):
+		o.metrics.ignore("duplicate")
 		log.DebugContext(ctx, "duplicate reply dropped")
 		return nil
 	case errors.Is(err, postgres.ErrNotFound):
@@ -300,16 +327,25 @@ func (o *Orchestrator) SweepTimeouts(ctx context.Context) (int, error) {
 		return 0, err
 	}
 	var (
-		moved int
+		count int
 		errs  []error
 	)
 	for _, id := range ids {
 		log := o.logger.With(slog.String("saga_id", id))
-		var changed bool
+		var (
+			changed bool
+			mv      moved
+			step    string
+			kind    saga.CommandKind
+		)
 		err := o.store.UpdateSaga(ctx, id, func(sg *saga.Saga, ord order.Order) ([]message.Record, error) {
-			before, step := sg.State, ""
+			before := sg.State
+			step, kind = "", saga.KindAction
 			if sg.Current >= 0 {
 				step = sg.Steps[sg.Current].Name
+			}
+			if before == saga.StateCompensating {
+				kind = saga.KindCompensate
 			}
 			next, err := sg.Timeout(now)
 			switch {
@@ -324,6 +360,7 @@ func (o *Orchestrator) SweepTimeouts(ctx context.Context) (int, error) {
 			if err != nil {
 				return nil, err
 			}
+			mv = moved{before: before, after: sg.State, created: sg.CreatedAt, at: now}
 			attrs := []any{slog.String("step", step), slog.String("from", string(before)), slog.String("to", string(sg.State))}
 			if next != nil {
 				attrs = append(attrs, slog.Int("attempt", next.Attempt), slog.Duration("backoff", next.Delay))
@@ -340,10 +377,12 @@ func (o *Orchestrator) SweepTimeouts(ctx context.Context) (int, error) {
 			continue
 		}
 		if changed {
-			moved++
+			count++
+			o.metrics.timeout(step, kind)
+			o.metrics.transition(mv)
 		}
 	}
-	return moved, errors.Join(errs...)
+	return count, errors.Join(errs...)
 }
 
 // RunTimeouts sweeps every interval until ctx ends, and again at once when
@@ -393,6 +432,7 @@ func (o *Orchestrator) Replay(ctx context.Context, sagaID, note string) (*saga.S
 	if err != nil {
 		return nil, fmt.Errorf("replay saga %s: %w", sagaID, err)
 	}
+	o.metrics.operatorAction("replay")
 	o.logger.WarnContext(ctx, "saga replayed by an operator", slog.String("saga_id", sagaID),
 		slog.String("order_id", replayed.Subject), slog.String("note", note))
 	return replayed, nil

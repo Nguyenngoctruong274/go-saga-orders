@@ -16,6 +16,7 @@ import (
 	"github.com/twmb/franz-go/pkg/kgo"
 
 	"github.com/Nguyenngoctruong274/go-saga-orders/internal/message"
+	"github.com/Nguyenngoctruong274/go-saga-orders/internal/metrics"
 	"github.com/Nguyenngoctruong274/go-saga-orders/internal/saga"
 )
 
@@ -233,8 +234,12 @@ func TestTransientErrorsAreRetriedInPlace(t *testing.T) {
 		}
 		return nil
 	}
-	run(t, c, cl, "g", col.handle)
+	reg := metrics.NewRegistry(nil)
+	run(t, c, cl, "g", col.handle, func(o *ConsumerOptions) { Instrument(reg, o) })
 	col.wait(t, 5)
+	if got := scrapeValue(t, reg, `kafka_handler_retries_total{topic="`+topic+`"}`); got != "3" {
+		t.Errorf("retries metric %q, want 3", got)
+	}
 	var order []string
 	for _, e := range col.snapshot() {
 		order = append(order, e.Subject)
@@ -263,10 +268,14 @@ func TestPermanentErrorsAreDeadLetteredAndSkipped(t *testing.T) {
 		t.Fatal(err)
 	}
 	col := newCollector()
-	run(t, c, cl, "g", col.handle)
+	reg := metrics.NewRegistry(nil)
+	run(t, c, cl, "g", col.handle, func(o *ConsumerOptions) { Instrument(reg, o) })
 	col.wait(t, 1)
 	if got := col.snapshot(); len(got) != 1 || got[0].Subject != "order-1" {
 		t.Fatalf("handled %+v", got)
+	}
+	if got := scrapeValue(t, reg, `kafka_dead_letters_total{topic="`+topic+`"}`); got != "1" {
+		t.Errorf("dead letters metric %q, want 1", got)
 	}
 
 	// The poison record is in the dead-letter topic, with why and where from.
@@ -428,4 +437,20 @@ func header(r *kgo.Record, key string) (string, bool) {
 		}
 	}
 	return "", false
+}
+
+// scrapeValue returns the value of series in reg's exposition, "" if it
+// is absent.
+func scrapeValue(t *testing.T, reg *metrics.Registry, series string) string {
+	t.Helper()
+	var b strings.Builder
+	if err := reg.Write(context.Background(), &b); err != nil {
+		t.Fatal(err)
+	}
+	for _, line := range strings.Split(b.String(), "\n") {
+		if v, ok := strings.CutPrefix(line, series+" "); ok {
+			return v
+		}
+	}
+	return ""
 }

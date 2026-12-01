@@ -160,3 +160,12 @@ func knownState(s saga.State) bool {
 	}
 	return false
 }
+
+// CountSagas returns how many sagas are in state.
+func (s *Store) CountSagas(ctx context.Context, state saga.State) (int, error) {
+	var n int
+	if err := s.db.QueryRowContext(ctx, `SELECT count(*) FROM sagas WHERE state = $1`, string(state)).Scan(&n); err != nil {
+		return 0, fmt.Errorf("count sagas: %w", err)
+	}
+	return n, nil
+}

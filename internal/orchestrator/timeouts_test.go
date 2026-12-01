@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/Nguyenngoctruong274/go-saga-orders/internal/message"
+	"github.com/Nguyenngoctruong274/go-saga-orders/internal/metrics"
 	"github.com/Nguyenngoctruong274/go-saga-orders/internal/order"
 	"github.com/Nguyenngoctruong274/go-saga-orders/internal/postgres"
 	"github.com/Nguyenngoctruong274/go-saga-orders/internal/saga"
@@ -304,5 +305,52 @@ func TestAbort(t *testing.T) {
 	}
 	if _, err := f.orch.Abort(ctx, "no-such-saga", "x"); !errors.Is(err, postgres.ErrNotFound) {
 		t.Fatalf("abort of an unknown saga: %v", err)
+	}
+}
+
+func TestTimeoutAndOperatorMetrics(t *testing.T) {
+	f, c := newClockedFixture(t)
+	reg := metrics.NewRegistry(nil)
+	m := NewMetrics(reg, f.store)
+	f.orch = New(f.store, quiet, WithClock(c.now), WithMetrics(m))
+	ctx := context.Background()
+
+	ord := f.place(t)
+	reserve := f.only(t, message.InventoryReserve)
+	f.expire(t, c, ord.ID, 1)
+	f.held(t, 1)
+	second := f.only(t, message.InventoryReserve)
+	late := answer(t, reserve, saga.OutcomeSucceeded, "")
+	f.handle(t, late) // stale: attempt 1 timed out
+	f.handle(t, late) // duplicate
+	f.handle(t, answer(t, second, saga.OutcomeSucceeded, ""))
+	_, sg := f.status(t, ord.ID)
+	if _, err := f.orch.Abort(ctx, sg.ID, "ops: test"); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, tc := range []struct {
+		got  float64
+		want float64
+		what string
+	}{
+		{m.started.Value(), 1, "started"},
+		{m.timeouts.Value("reserve", "action"), 1, "timeouts"},
+		{m.ignored.Value("stale"), 1, "stale replies"},
+		{m.ignored.Value("duplicate"), 1, "duplicate replies"},
+		{m.replies.Value("reserve", "action", "succeeded"), 1, "applied replies"},
+		{m.operator.Value("abort"), 1, "aborts"},
+		{m.finished.Value("compensated"), 0, "finished (still compensating)"},
+	} {
+		if tc.got != tc.want {
+			t.Errorf("%s = %v, want %v", tc.what, tc.got, tc.want)
+		}
+	}
+	var b strings.Builder
+	if err := reg.Write(ctx, &b); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(b.String(), "saga_in_flight 1\n") || !strings.Contains(b.String(), "saga_failed 0\n") {
+		t.Fatalf("gauges:\n%s", b.String())
 	}
 }

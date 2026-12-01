@@ -15,6 +15,7 @@ import (
 	"github.com/Nguyenngoctruong274/go-saga-orders/internal/httpapi"
 	"github.com/Nguyenngoctruong274/go-saga-orders/internal/kafka"
 	"github.com/Nguyenngoctruong274/go-saga-orders/internal/message"
+	"github.com/Nguyenngoctruong274/go-saga-orders/internal/metrics"
 	"github.com/Nguyenngoctruong274/go-saga-orders/internal/orchestrator"
 	"github.com/Nguyenngoctruong274/go-saga-orders/internal/outbox"
 	"github.com/Nguyenngoctruong274/go-saga-orders/internal/postgres"
@@ -117,11 +118,15 @@ func run() error {
 	// consumer group, so several ordersd instances share the partitions of
 	// saga.replies. It stops with the shutdown signal (in-flight replies
 	// finish and are committed) and before the database closes.
-	orch := orchestrator.New(store, logger)
-	consumer, err := kafka.NewConsumer(kafka.ConsumerOptions{
+	reg := metrics.NewRegistry(logger)
+	metrics.RegisterProcess(reg, time.Now())
+	orch := orchestrator.New(store, logger, orchestrator.WithMetrics(orchestrator.NewMetrics(reg, store)))
+	consumerOpts := kafka.ConsumerOptions{
 		Brokers: cfg.KafkaBrokers, Group: orchestrator.Group, Topics: []string{message.TopicSagaReplies},
 		DeadLetters: kc, Logger: logger,
-	}, orch.HandleReply)
+	}
+	kafka.Instrument(reg, &consumerOpts)
+	consumer, err := kafka.NewConsumer(consumerOpts, orch.HandleReply)
 	if err != nil {
 		return err
 	}
@@ -164,6 +169,6 @@ func run() error {
 		logger.Info("admin API disabled: SAGA_ADMIN_TOKEN is not set")
 	}
 	return srv.Run(ctx, httpapi.NewHandler(logger, httpapi.Options{
-		Ready: srv.Ready, Orders: orch, AdminToken: cfg.AdminToken,
+		Ready: srv.Ready, Orders: orch, AdminToken: cfg.AdminToken, Metrics: reg,
 	}))
 }

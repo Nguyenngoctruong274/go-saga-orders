@@ -10,6 +10,7 @@ import (
 	"github.com/Nguyenngoctruong274/go-saga-orders/internal/config"
 	"github.com/Nguyenngoctruong274/go-saga-orders/internal/httpapi"
 	"github.com/Nguyenngoctruong274/go-saga-orders/internal/kafka"
+	"github.com/Nguyenngoctruong274/go-saga-orders/internal/metrics"
 	"github.com/Nguyenngoctruong274/go-saga-orders/internal/postgres"
 	"github.com/Nguyenngoctruong274/go-saga-orders/internal/service"
 )
@@ -54,15 +55,20 @@ func Run(ctx context.Context, cfg config.Config, logger *slog.Logger, d Daemon) 
 	}
 	defer kc.Close()
 
+	reg := metrics.NewRegistry(logger)
+	metrics.RegisterProcess(reg, time.Now())
 	rt := New(db, kc, string(cfg.Service), d.Handlers, logger)
+	rt.Instrument(reg)
 	if cfg.FaultFailRate > 0 || cfg.FaultDropReplyRate > 0 {
 		rt.InjectFaults(Faults{FailBefore: cfg.FaultFailRate, DropReply: cfg.FaultDropReplyRate})
 		logger.Warn("fault injection is on", slog.Float64("fail_rate", cfg.FaultFailRate),
 			slog.Float64("drop_reply_rate", cfg.FaultDropReplyRate))
 	}
-	consumer, err := kafka.NewConsumer(kafka.ConsumerOptions{
+	consumerOpts := kafka.ConsumerOptions{
 		Brokers: cfg.KafkaBrokers, Group: string(cfg.Service), Topics: []string{d.Topic}, DeadLetters: kc, Logger: logger,
-	}, rt.HandleCommand)
+	}
+	kafka.Instrument(reg, &consumerOpts)
+	consumer, err := kafka.NewConsumer(consumerOpts, rt.HandleCommand)
 	if err != nil {
 		return err
 	}
@@ -90,7 +96,7 @@ func Run(ctx context.Context, cfg config.Config, logger *slog.Logger, d Daemon) 
 			return kc.Ping(ctx)
 		},
 	})
-	return srv.Run(ctx, httpapi.NewHandler(logger, httpapi.Options{Ready: srv.Ready}))
+	return srv.Run(ctx, httpapi.NewHandler(logger, httpapi.Options{Ready: srv.Ready, Metrics: reg}))
 }
 
 // pruneLoop keeps the inbox a week, beyond the retention of the command

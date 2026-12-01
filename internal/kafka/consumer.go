@@ -62,6 +62,10 @@ type ConsumerOptions struct {
 	RetryBase, RetryMax time.Duration
 	// MaxPollRecords caps one batch. Default 500.
 	MaxPollRecords int
+	// OnRetry and OnDeadLetter, when set, are told the topic of a record
+	// whose handler failed transiently, and of one dead-lettered: hooks for
+	// metrics. They must not block.
+	OnRetry, OnDeadLetter func(topic string)
 }
 
 // Consumer reads Topics as a member of Group and feeds a Handler.
@@ -207,11 +211,17 @@ func (c *Consumer) handle(ctx context.Context, kr *kgo.Record) bool {
 				break
 			}
 			log.Error("record dead-lettered", slog.String("dead_letter_topic", message.DeadLetter(kr.Topic)), slog.Any("error", err))
+			if c.opts.OnDeadLetter != nil {
+				c.opts.OnDeadLetter(kr.Topic)
+			}
 			return true
 		case ctx.Err() != nil:
 			return false
 		default:
 			log.Warn("handler failed; retrying", slog.Int("attempt", attempt), slog.Duration("backoff", delay), slog.Any("error", err))
+			if c.opts.OnRetry != nil {
+				c.opts.OnRetry(kr.Topic)
+			}
 		}
 		select {
 		case <-ctx.Done():

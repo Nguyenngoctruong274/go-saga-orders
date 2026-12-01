@@ -1,0 +1,130 @@
+# Alerts for go-saga-orders. Every metric named here is exported by a
+# daemon; internal/e2e/metrics_test.go fails if one is renamed or gone.
+#
+# severity: page wakes someone (money or stock is stuck, or customers get
+# errors); ticket is for working hours.
+groups:
+  - name: go-saga-orders
+    rules:
+      - alert: SagaDeadLettered
+        expr: saga_failed > 0
+        for: 1m
+        labels:
+          severity: page
+        annotations:
+          summary: "{{ $value }} saga(s) failed and wait for an operator"
+          description: >-
+            A compensation was refused or kept timing out: stock or money may
+            be held for an order that will not complete. List them with
+            `ordersd sagas failed` (or GET /v1/sagas?state=failed), fix the
+            cause, then `ordersd sagas replay <id> "<who, why>"`.
+
+      - alert: OutboxStalled
+        expr: outbox_oldest_seconds > 30
+        for: 2m
+        labels:
+          severity: page
+        annotations:
+          summary: "ordersd's outbox has not been published for {{ $value | humanizeDuration }}"
+          description: >-
+            Commands are written but not reaching Kafka, so every order in
+            flight is stuck. Check the relay's logs and Kafka; the rows are
+            safe and go out in order once the broker is back.
+
+      - alert: SagasNotFinishing
+        expr: saga_in_flight > 0 and on() sum(rate(saga_finished_total[15m])) == 0
+        for: 15m
+        labels:
+          severity: page
+        annotations:
+          summary: "{{ $value }} saga(s) in flight and none finished in 15 minutes"
+          description: >-
+            Replies are not coming back or not being applied. Check the
+            participants, the reply consumer's lag and kafka_handler_retries_total.
+
+      - alert: SagaTimeoutsHigh
+        expr: sum(rate(saga_timeouts_total[5m])) / clamp_min(sum(rate(saga_started_total[5m])), 0.001) > 0.05
+        for: 10m
+        labels:
+          severity: ticket
+        annotations:
+          summary: "More than 5% of sagas hit a command timeout"
+          description: >-
+            A participant is slow or dropping replies. saga_timeouts_total by
+            step says which one.
+
+      - alert: SagaSlow
+        expr: histogram_quantile(0.99, sum by (le) (rate(saga_duration_seconds_bucket{state="completed"}[10m]))) > 5
+        for: 10m
+        labels:
+          severity: ticket
+        annotations:
+          summary: "p99 time to confirm an order is {{ $value | humanizeDuration }}"
+
+      - alert: SagaRejectionsHigh
+        expr: >-
+          sum(rate(saga_finished_total{state="compensated"}[15m]))
+            / clamp_min(sum(rate(saga_finished_total[15m])), 0.001) > 0.5
+        for: 15m
+        labels:
+          severity: ticket
+        annotations:
+          summary: "More than half of the orders are rejected"
+          description: >-
+            Usually a business cause (stock ran out, a payment limit), but a
+            sudden jump after a deploy is a bug. saga_replies_total by step
+            and outcome shows where they fail.
+
+      - alert: KafkaDeadLetters
+        expr: sum by (job, topic) (increase(kafka_dead_letters_total[10m])) > 0
+        labels:
+          severity: ticket
+        annotations:
+          summary: "{{ $labels.job }} dead-lettered records from {{ $labels.topic }}"
+          description: >-
+            Records that can never be handled went to {{ $labels.topic }}.dlq,
+            with the error in the dlq-error header. A bug or a bad producer.
+
+      - alert: KafkaHandlerRetrying
+        expr: sum by (job, topic) (rate(kafka_handler_retries_total[5m])) > 1
+        for: 5m
+        labels:
+          severity: ticket
+        annotations:
+          summary: "{{ $labels.job }} keeps retrying records of {{ $labels.topic }}"
+          description: >-
+            A handler fails transiently (its database, usually), holding back
+            its partition. Look at the logs for "handler failed; retrying".
+
+      - alert: HTTPErrors
+        expr: >-
+          sum by (job) (rate(http_requests_total{code=~"5.."}[5m]))
+            / clamp_min(sum by (job) (rate(http_requests_total[5m])), 0.001) > 0.01
+        for: 5m
+        labels:
+          severity: page
+        annotations:
+          summary: "{{ $labels.job }} answers more than 1% of requests with a 5xx"
+
+      - alert: FaultInjectionOn
+        expr: sum by (job) (increase(participant_injected_faults_total[10m])) > 0
+        labels:
+          severity: ticket
+        annotations:
+          summary: "{{ $labels.job }} is injecting faults"
+          description: SAGA_FAULT_FAIL_RATE or SAGA_FAULT_DROP_REPLY_RATE is set. Fine in a chaos run, a mistake anywhere else.
+
+      - alert: DaemonRestarting
+        expr: changes(process_start_time_seconds[30m]) > 2
+        labels:
+          severity: ticket
+        annotations:
+          summary: "{{ $labels.job }} restarted {{ $value }} times in 30 minutes"
+
+      - alert: DaemonDown
+        expr: up{job=~"ordersd|inventoryd|paymentd"} == 0
+        for: 1m
+        labels:
+          severity: page
+        annotations:
+          summary: "{{ $labels.job }} is not answering /metrics"

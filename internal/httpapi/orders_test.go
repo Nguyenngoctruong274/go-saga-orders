@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Nguyenngoctruong274/go-saga-orders/internal/metrics"
 	"github.com/Nguyenngoctruong274/go-saga-orders/internal/orchestrator"
 	"github.com/Nguyenngoctruong274/go-saga-orders/internal/order"
 	"github.com/Nguyenngoctruong274/go-saga-orders/internal/postgres"
@@ -297,5 +298,27 @@ func TestProbesOnlyWithoutOrders(t *testing.T) {
 	h := newTestHandler(t, nil)
 	if rec := do(t, h, "POST", "/v1/orders", orderBody, nil); rec.Code != 404 {
 		t.Fatalf("a participant serves /v1/orders: %d", rec.Code)
+	}
+}
+
+func TestMetricsEndpointAndRequestCounts(t *testing.T) {
+	reg := metrics.NewRegistry(nil)
+	h := NewHandler(slog.New(slog.DiscardHandler), Options{Orders: &fakeOrders{err: postgres.ErrNotFound}, Metrics: reg})
+	do(t, h, "GET", "/v1/orders/a", "", nil)
+	do(t, h, "GET", "/v1/orders/b", "", nil)
+	do(t, h, "GET", "/nope", "", nil)
+	rec := do(t, h, "GET", "/metrics", "", nil)
+	body := rec.Body.String()
+	for _, want := range []string{
+		`http_requests_total{route="GET /v1/orders/{id}",code="404"} 2`,
+		`http_requests_total{route="unmatched",code="404"} 1`,
+		`http_request_duration_seconds_count{route="GET /v1/orders/{id}"} 2`,
+	} {
+		if !strings.Contains(body, want) {
+			t.Errorf("metrics lack %s:\n%s", want, body)
+		}
+	}
+	if strings.Contains(body, "/v1/orders/a") {
+		t.Fatal("a raw path became a label value")
 	}
 }

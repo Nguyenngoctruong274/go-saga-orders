@@ -1,0 +1,19 @@
+# Scrapes the three daemons. Day 10's compose stack mounts this file and
+# alerts.yml into Prometheus.
+global:
+  scrape_interval: 5s
+  evaluation_interval: 15s
+
+rule_files:
+  - alerts.yml
+
+scrape_configs:
+  - job_name: ordersd
+    static_configs:
+      - targets: ["ordersd:8080"]
+  - job_name: inventoryd
+    static_configs:
+      - targets: ["inventoryd:8081"]
+  - job_name: paymentd
+    static_configs:
+      - targets: ["paymentd:8082"]
