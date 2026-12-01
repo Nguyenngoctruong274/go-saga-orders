@@ -103,59 +103,74 @@ func (s *Store) CreateOrder(ctx context.Context, o order.Order, sg *saga.Saga, o
 // replies racing for one saga cannot both apply.
 func (s *Store) SaveSaga(ctx context.Context, sg *saga.Saga, readVersion int, out []message.Record) error {
 	return s.inTx(ctx, "save saga", out, func(tx *sql.Tx) error {
-		deadline, _ := sg.Deadline()
-		res, err := tx.ExecContext(ctx, `
+		return saveSagaTx(ctx, tx, sg, readVersion, out)
+	})
+}
+
+func saveSagaTx(ctx context.Context, tx *sql.Tx, sg *saga.Saga, readVersion int, out []message.Record) error {
+	deadline, _ := sg.Deadline()
+	res, err := tx.ExecContext(ctx, `
 			UPDATE sagas SET state = $3, current_step = $4, version = $5, reason = $6, deadline = $7, updated_at = $8
 			WHERE id = $1 AND version = $2`,
-			sg.ID, readVersion, string(sg.State), sg.Current, sg.Version, sg.Reason, nullTime(deadline), sg.UpdatedAt)
-		if err != nil {
+		sg.ID, readVersion, string(sg.State), sg.Current, sg.Version, sg.Reason, nullTime(deadline), sg.UpdatedAt)
+	if err != nil {
+		return fmt.Errorf("save saga %s: %w", sg.ID, err)
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		var exists bool
+		if err := tx.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM sagas WHERE id = $1)`, sg.ID).Scan(&exists); err != nil {
 			return fmt.Errorf("save saga %s: %w", sg.ID, err)
 		}
-		if n, _ := res.RowsAffected(); n == 0 {
-			var exists bool
-			if err := tx.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM sagas WHERE id = $1)`, sg.ID).Scan(&exists); err != nil {
-				return fmt.Errorf("save saga %s: %w", sg.ID, err)
-			}
-			if !exists {
-				return fmt.Errorf("save saga %s: %w", sg.ID, ErrNotFound)
-			}
-			return fmt.Errorf("save saga %s at version %d: %w", sg.ID, readVersion, ErrConflict)
+		if !exists {
+			return fmt.Errorf("save saga %s: %w", sg.ID, ErrNotFound)
 		}
-		for i, st := range sg.Steps {
-			if _, err := tx.ExecContext(ctx, `
+		return fmt.Errorf("save saga %s at version %d: %w", sg.ID, readVersion, ErrConflict)
+	}
+	for i, st := range sg.Steps {
+		if _, err := tx.ExecContext(ctx, `
 				UPDATE saga_steps SET status = $3, attempt = $4, tries = $5, deadline = $6, reason = $7
 				WHERE saga_id = $1 AND idx = $2`,
-				sg.ID, i, string(st.Status), st.Attempt, st.Tries, nullTime(st.Deadline), st.Reason); err != nil {
-				return fmt.Errorf("save saga %s step %s: %w", sg.ID, st.Name, err)
-			}
+			sg.ID, i, string(st.Status), st.Attempt, st.Tries, nullTime(st.Deadline), st.Reason); err != nil {
+			return fmt.Errorf("save saga %s step %s: %w", sg.ID, st.Name, err)
 		}
-		var stored int
-		if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM saga_events WHERE saga_id = $1`, sg.ID).Scan(&stored); err != nil {
-			return fmt.Errorf("save saga %s: %w", sg.ID, err)
+	}
+	var stored int
+	if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM saga_events WHERE saga_id = $1`, sg.ID).Scan(&stored); err != nil {
+		return fmt.Errorf("save saga %s: %w", sg.ID, err)
+	}
+	if err := appendEvents(ctx, tx, sg, stored); err != nil {
+		return err
+	}
+	if sg.Terminal() {
+		if _, err := tx.ExecContext(ctx, `UPDATE orders SET status = $2, updated_at = $3 WHERE id = $1`,
+			sg.Subject, string(order.StatusOf(sg.State)), sg.UpdatedAt); err != nil {
+			return fmt.Errorf("save saga %s: order status: %w", sg.ID, err)
 		}
-		if err := appendEvents(ctx, tx, sg, stored); err != nil {
-			return err
-		}
-		if sg.Terminal() {
-			if _, err := tx.ExecContext(ctx, `UPDATE orders SET status = $2, updated_at = $3 WHERE id = $1`,
-				sg.Subject, string(order.StatusOf(sg.State)), sg.UpdatedAt); err != nil {
-				return fmt.Errorf("save saga %s: order status: %w", sg.ID, err)
-			}
-		}
-		return insertOutbox(ctx, tx, sg.ID, out)
-	})
+	}
+	return insertOutbox(ctx, tx, sg.ID, out)
+}
+
+// querier is what *sql.DB and *sql.Tx have in common, so reads can run
+// inside a transaction or outside one.
+type querier interface {
+	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
+	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
 }
 
 // GetOrder returns an order.
 func (s *Store) GetOrder(ctx context.Context, id string) (order.Order, error) {
+	return getOrder(ctx, s.db, id, "")
+}
+
+func getOrder(ctx context.Context, q querier, id, lock string) (order.Order, error) {
 	var (
 		o      order.Order
 		items  []byte
 		status string
 	)
-	err := s.db.QueryRowContext(ctx, `
+	err := q.QueryRowContext(ctx, `
 		SELECT id, customer_id, items, amount_minor, currency, status, created_at, updated_at
-		FROM orders WHERE id = $1`, id).
+		FROM orders WHERE id = $1`+lock, id).
 		Scan(&o.ID, &o.CustomerID, &items, &o.AmountMinor, &o.Currency, &status, &o.CreatedAt, &o.UpdatedAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return o, fmt.Errorf("order %s: %w", id, ErrNotFound)
@@ -173,21 +188,21 @@ func (s *Store) GetOrder(ctx context.Context, id string) (order.Order, error) {
 // LoadSaga reads a saga with its steps and timeline, attached to its
 // definition again.
 func (s *Store) LoadSaga(ctx context.Context, id string) (*saga.Saga, error) {
-	return s.loadSaga(ctx, `WHERE id = $1`, id)
+	return s.loadSaga(ctx, s.db, `WHERE id = $1`, id)
 }
 
 // SagaOf returns the saga of definition that places subject (an order).
 func (s *Store) SagaOf(ctx context.Context, definition, subject string) (*saga.Saga, error) {
-	return s.loadSaga(ctx, `WHERE definition = $1 AND subject = $2`, definition, subject)
+	return s.loadSaga(ctx, s.db, `WHERE definition = $1 AND subject = $2`, definition, subject)
 }
 
-func (s *Store) loadSaga(ctx context.Context, where string, args ...any) (*saga.Saga, error) {
+func (s *Store) loadSaga(ctx context.Context, q querier, where string, args ...any) (*saga.Saga, error) {
 	var (
 		sg    saga.Saga
 		def   string
 		state string
 	)
-	err := s.db.QueryRowContext(ctx, `
+	err := q.QueryRowContext(ctx, `
 		SELECT id, definition, subject, state, current_step, version, reason, created_at, updated_at
 		FROM sagas `+where, args...).
 		Scan(&sg.ID, &def, &sg.Subject, &state, &sg.Current, &sg.Version, &sg.Reason, &sg.CreatedAt, &sg.UpdatedAt)
@@ -203,7 +218,7 @@ func (s *Store) loadSaga(ctx context.Context, where string, args ...any) (*saga.
 	}
 	sg.Definition, sg.State = d, saga.State(state)
 
-	rows, err := s.db.QueryContext(ctx, `
+	rows, err := q.QueryContext(ctx, `
 		SELECT name, status, attempt, tries, deadline, reason FROM saga_steps WHERE saga_id = $1 ORDER BY idx`, sg.ID)
 	if err != nil {
 		return nil, fmt.Errorf("saga %s steps: %w", sg.ID, err)
@@ -228,7 +243,7 @@ func (s *Store) loadSaga(ctx context.Context, where string, args ...any) (*saga.
 		return nil, fmt.Errorf("saga %s has %d steps, its definition %s has %d", sg.ID, len(sg.Steps), def, len(d.Steps))
 	}
 
-	evs, err := s.db.QueryContext(ctx, `
+	evs, err := q.QueryContext(ctx, `
 		SELECT at, kind, step, attempt, reason FROM saga_events WHERE saga_id = $1 ORDER BY seq`, sg.ID)
 	if err != nil {
 		return nil, fmt.Errorf("saga %s timeline: %w", sg.ID, err)
