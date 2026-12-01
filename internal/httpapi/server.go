@@ -1,5 +1,5 @@
 // Package httpapi exposes a daemon over HTTP: the probes for the platform
-// now, and the order and saga API under /v1 once it exists.
+// and, in ordersd, the order and saga API under /v1.
 package httpapi
 
 import (
@@ -20,11 +20,18 @@ type Options struct {
 	// Ready reports whether the service can take traffic (dependencies up,
 	// not draining). nil means always ready.
 	Ready func(context.Context) error
+	// Orders serves the /v1 API; nil serves only the probes (the
+	// participants).
+	Orders Orders
+	// AdminToken guards the operators' /v1/sagas routes, sent as a bearer
+	// token; empty leaves those routes out.
+	AdminToken string
 }
 
 type api struct {
 	logger *slog.Logger
 	ready  func(context.Context) error
+	orders Orders
 }
 
 // NewHandler returns the root handler of a daemon.
@@ -37,6 +44,9 @@ func NewHandler(logger *slog.Logger, opts Options) http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", a.healthz)
 	mux.HandleFunc("GET /readyz", a.readyz)
+	if opts.Orders != nil {
+		a.routes(mux, opts.Orders, opts.AdminToken)
+	}
 	return a.withRequestID(a.logRequests(mux))
 }
 

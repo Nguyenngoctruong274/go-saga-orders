@@ -160,5 +160,10 @@ func run() error {
 			return kc.Ping(ctx)
 		},
 	})
-	return srv.Run(ctx, httpapi.NewHandler(logger, httpapi.Options{Ready: srv.Ready}))
+	if cfg.AdminToken == "" {
+		logger.Info("admin API disabled: SAGA_ADMIN_TOKEN is not set")
+	}
+	return srv.Run(ctx, httpapi.NewHandler(logger, httpapi.Options{
+		Ready: srv.Ready, Orders: orch, AdminToken: cfg.AdminToken,
+	}))
 }

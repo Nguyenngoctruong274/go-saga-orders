@@ -58,7 +58,9 @@ func New(store Store, logger *slog.Logger, opts ...Option) *Orchestrator {
 	if logger == nil {
 		logger = slog.Default()
 	}
-	o := &Orchestrator{store: store, logger: logger, now: func() time.Time { return time.Now().UTC() }}
+	// PostgreSQL keeps microseconds: stamping at that resolution makes an
+	// order read back equal to the one just placed.
+	o := &Orchestrator{store: store, logger: logger, now: func() time.Time { return time.Now().UTC().Truncate(time.Microsecond) }}
 	for _, opt := range opts {
 		opt(o)
 	}

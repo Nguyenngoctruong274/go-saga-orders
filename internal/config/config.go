@@ -14,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 )
 
 // Service names one of the daemons in this repository.
@@ -59,6 +60,9 @@ type Config struct {
 	// TimeoutSweep (ordersd) is how often overdue commands are looked
 	// for. A lost reply is noticed at most this long after its deadline.
 	TimeoutSweep time.Duration
+	// AdminToken (ordersd) is the bearer token of the operators' saga
+	// API; empty disables that API. It is never logged or echoed.
+	AdminToken string
 
 	// InitialStock (inventoryd) sets stock levels at start: SKU to units.
 	// Empty leaves the stock table as it is.
@@ -153,6 +157,14 @@ func load(svc Service, getenv func(string) string) (Config, error) {
 			errs = append(errs, errors.New("SAGA_TIMEOUT_SWEEP: must be a duration of at least 10ms"))
 		} else {
 			cfg.TimeoutSweep = d
+		}
+	}
+
+	if tok := getenv("SAGA_ADMIN_TOKEN"); tok != "" {
+		if len(tok) < 32 || strings.ContainsFunc(tok, unicode.IsSpace) {
+			errs = append(errs, errors.New("SAGA_ADMIN_TOKEN: must be at least 32 characters without spaces (openssl rand -hex 32)"))
+		} else {
+			cfg.AdminToken = tok
 		}
 	}
 

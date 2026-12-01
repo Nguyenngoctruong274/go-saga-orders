@@ -64,6 +64,7 @@ func TestLoadOverrides(t *testing.T) {
 		"SAGA_SHUTDOWN_TIMEOUT":      "30s",
 		"SAGA_SHUTDOWN_DRAIN":        "5s",
 		"SAGA_TIMEOUT_SWEEP":         "250ms",
+		"SAGA_ADMIN_TOKEN":           "0123456789abcdef0123456789abcdef",
 		"SAGA_LOG_LEVEL":             "DEBUG",
 	}))
 	if err != nil {
@@ -82,6 +83,7 @@ func TestLoadOverrides(t *testing.T) {
 		ShutdownTimeout:   30 * time.Second,
 		ShutdownDrain:     5 * time.Second,
 		TimeoutSweep:      250 * time.Millisecond,
+		AdminToken:        "0123456789abcdef0123456789abcdef",
 		LogLevel:          slog.LevelDebug,
 	}
 	if !reflect.DeepEqual(cfg, want) {
@@ -123,6 +125,8 @@ func TestLoadInvalid(t *testing.T) {
 		{"shutdown timeout zero", with("SAGA_SHUTDOWN_TIMEOUT", "0"), "SAGA_SHUTDOWN_TIMEOUT"},
 		{"shutdown timeout text", with("SAGA_SHUTDOWN_TIMEOUT", "soon"), "SAGA_SHUTDOWN_TIMEOUT"},
 		{"shutdown drain negative", with("SAGA_SHUTDOWN_DRAIN", "-1s"), "SAGA_SHUTDOWN_DRAIN"},
+		{"admin token too short", with("SAGA_ADMIN_TOKEN", "hunter2"), "SAGA_ADMIN_TOKEN"},
+		{"admin token with a space", with("SAGA_ADMIN_TOKEN", "0123456789abcdef 0123456789abcdef"), "SAGA_ADMIN_TOKEN"},
 		{"timeout sweep too fast", with("SAGA_TIMEOUT_SWEEP", "1ms"), "SAGA_TIMEOUT_SWEEP"},
 		{"timeout sweep not a duration", with("SAGA_TIMEOUT_SWEEP", "often"), "SAGA_TIMEOUT_SWEEP"},
 		{"log level", with("SAGA_LOG_LEVEL", "verbose"), `SAGA_LOG_LEVEL: unsupported level "verbose"`},
@@ -170,6 +174,10 @@ func TestLoadDoesNotLeakThePassword(t *testing.T) {
 	}
 	if strings.Contains(err.Error(), "hunter2") {
 		t.Fatalf("error %q echoes the password", err)
+	}
+	_, err = load(Orders, envFrom(with("SAGA_ADMIN_TOKEN", "s3cret-but-short")))
+	if err == nil || strings.Contains(err.Error(), "s3cret") {
+		t.Fatalf("error %v: want one that does not echo the admin token", err)
 	}
 }
 
