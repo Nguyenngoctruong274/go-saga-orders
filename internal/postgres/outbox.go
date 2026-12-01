@@ -24,8 +24,11 @@ const relayLock = "go-saga-orders:outbox-relay"
 // those acknowledged.
 type PublishFunc func(ctx context.Context, recs []message.Record) []error
 
-// RelayOutbox publishes up to limit unpublished outbox rows, oldest first,
-// and marks the ones that made it. It returns how many it marked.
+// RelayOutbox publishes up to limit unpublished outbox rows that are due,
+// oldest first, and marks the ones that made it. It returns how many it
+// marked. Rows held back for a retry's backoff are left for a later
+// round; a saga has nothing else queued behind such a row, since it waits
+// for the retry's reply, so holding it back does not reorder the saga.
 //
 // One relay runs at a time: the transaction takes an advisory lock, and
 // an instance that cannot get it returns 0 at once. That is what keeps
@@ -59,7 +62,7 @@ func (s *Store) RelayOutbox(ctx context.Context, limit int, publish PublishFunc)
 
 	rows, err := tx.QueryContext(ctx, `
 		SELECT id, saga_id, topic, key, value, headers FROM outbox
-		WHERE published_at IS NULL ORDER BY id LIMIT $1`, limit)
+		WHERE published_at IS NULL AND available_at <= now() ORDER BY id LIMIT $1`, limit)
 	if err != nil {
 		return 0, fmt.Errorf("relay outbox: %w", err)
 	}
@@ -138,15 +141,17 @@ func (s *Store) PruneOutbox(ctx context.Context, olderThan time.Duration) (int64
 	return n, nil
 }
 
-// OutboxBacklog reports how many rows wait to be published and how long
-// the oldest has waited.
+// OutboxBacklog reports how many rows are due and wait to be published,
+// and how long the oldest has waited since it became due. Rows still in
+// their backoff are not backlog.
 func (s *Store) OutboxBacklog(ctx context.Context) (int, time.Duration, error) {
 	var (
 		n   int
 		age sql.NullFloat64
 	)
 	err := s.db.QueryRowContext(ctx, `
-		SELECT count(*), extract(epoch FROM now() - min(created_at)) FROM outbox WHERE published_at IS NULL`).Scan(&n, &age)
+		SELECT count(*), extract(epoch FROM now() - min(available_at))
+		FROM outbox WHERE published_at IS NULL AND available_at <= now()`).Scan(&n, &age)
 	if err != nil {
 		return 0, 0, fmt.Errorf("outbox backlog: %w", err)
 	}

@@ -28,6 +28,9 @@ type Store interface {
 	CreateOrder(ctx context.Context, o order.Order, sg *saga.Saga, out []message.Record) error
 	ProcessReply(ctx context.Context, messageID, sagaID string, decide postgres.Decide) error
 	PruneInbox(ctx context.Context, olderThan time.Duration) (int64, error)
+	UpdateSaga(ctx context.Context, sagaID string, decide postgres.Decide) error
+	DueSagas(ctx context.Context, now time.Time, limit int) ([]string, error)
+	FailedSagas(ctx context.Context, limit int) ([]postgres.DeadLetter, error)
 }
 
 // Orchestrator places orders and applies replies.
@@ -37,12 +40,24 @@ type Orchestrator struct {
 	now    func() time.Time
 }
 
+// Option configures an Orchestrator.
+type Option func(*Orchestrator)
+
+// WithClock replaces the wall clock the orchestrator stamps transitions
+// with and judges deadlines by; tests use it to make timeouts happen
+// without waiting for them.
+func WithClock(now func() time.Time) Option { return func(o *Orchestrator) { o.now = now } }
+
 // New returns an Orchestrator over store.
-func New(store Store, logger *slog.Logger) *Orchestrator {
+func New(store Store, logger *slog.Logger, opts ...Option) *Orchestrator {
 	if logger == nil {
 		logger = slog.Default()
 	}
-	return &Orchestrator{store: store, logger: logger, now: func() time.Time { return time.Now().UTC() }}
+	o := &Orchestrator{store: store, logger: logger, now: func() time.Time { return time.Now().UTC() }}
+	for _, opt := range opts {
+		opt(o)
+	}
+	return o
 }
 
 // PlaceOrder validates spec, creates the order and its saga, and queues
@@ -157,4 +172,126 @@ func (o *Orchestrator) PruneInbox(ctx context.Context, retention, every time.Dur
 			o.logger.Info("inbox pruned", slog.Int64("rows", n))
 		}
 	}
+}
+
+// sweepBatch bounds how many overdue sagas one sweep handles; a larger
+// backlog is worked off by the sweeps that follow at once.
+const sweepBatch = 100
+
+// SweepTimeouts applies Timeout to every saga whose command in flight is
+// overdue: the command is sent again after its backoff while attempts
+// remain, and after the last one the step is compensated (or, for a
+// compensation, the saga fails and is dead-lettered). Each saga is its
+// own transaction under its row lock, so a reply racing the sweep wins or
+// loses cleanly: whichever comes second finds the attempt settled. It
+// returns how many sagas moved; failures are logged, joined and returned
+// after the others are done.
+func (o *Orchestrator) SweepTimeouts(ctx context.Context) (int, error) {
+	now := o.now()
+	ids, err := o.store.DueSagas(ctx, now, sweepBatch)
+	if err != nil {
+		return 0, err
+	}
+	var (
+		moved int
+		errs  []error
+	)
+	for _, id := range ids {
+		log := o.logger.With(slog.String("saga_id", id))
+		var changed bool
+		err := o.store.UpdateSaga(ctx, id, func(sg *saga.Saga, ord order.Order) ([]message.Record, error) {
+			before, step := sg.State, ""
+			if sg.Current >= 0 {
+				step = sg.Steps[sg.Current].Name
+			}
+			next, err := sg.Timeout(now)
+			switch {
+			case errors.Is(err, saga.ErrNotDue), errors.Is(err, saga.ErrTerminal), errors.Is(err, saga.ErrInvalidState):
+				// A reply got there first.
+				return nil, nil
+			case err != nil:
+				return nil, err
+			}
+			changed = true
+			out, err := o.follow(sg, ord, next, "", now)
+			if err != nil {
+				return nil, err
+			}
+			attrs := []any{slog.String("step", step), slog.String("from", string(before)), slog.String("to", string(sg.State))}
+			if next != nil {
+				attrs = append(attrs, slog.Int("attempt", next.Attempt), slog.Duration("backoff", next.Delay))
+			}
+			if sg.State == saga.StateFailed {
+				log.ErrorContext(ctx, "saga dead-lettered: compensation timed out", append(attrs, slog.String("reason", sg.Reason))...)
+			} else {
+				log.WarnContext(ctx, "command timed out", attrs...)
+			}
+			return out, nil
+		})
+		if err != nil {
+			errs = append(errs, fmt.Errorf("timeout saga %s: %w", id, err))
+			continue
+		}
+		if changed {
+			moved++
+		}
+	}
+	return moved, errors.Join(errs...)
+}
+
+// RunTimeouts sweeps every interval until ctx ends, and again at once when
+// a sweep filled its batch.
+func (o *Orchestrator) RunTimeouts(ctx context.Context, every time.Duration) {
+	t := time.NewTimer(every)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+		}
+		n, err := o.SweepTimeouts(ctx)
+		if err != nil && ctx.Err() == nil {
+			o.logger.Warn("timeout sweep failed", slog.Any("error", err))
+		}
+		if n >= sweepBatch {
+			t.Reset(0)
+		} else {
+			t.Reset(every)
+		}
+	}
+}
+
+// ErrNotFailed: Replay was asked for a saga that is not failed.
+var ErrNotFailed = errors.New("saga is not failed")
+
+// Replay sends a failed saga's failed compensation again, with fresh
+// attempts, once an operator has fixed whatever refused it; note records
+// who and why on the saga's timeline. The order goes back to pending
+// until the saga finishes again. It returns the saga as saved.
+func (o *Orchestrator) Replay(ctx context.Context, sagaID, note string) (*saga.Saga, error) {
+	if note == "" {
+		return nil, errors.New("replay: a note saying who replays and why is required")
+	}
+	var replayed *saga.Saga
+	err := o.store.UpdateSaga(ctx, sagaID, func(sg *saga.Saga, ord order.Order) ([]message.Record, error) {
+		now := o.now()
+		next, err := sg.Replay(note, now)
+		if err != nil {
+			return nil, fmt.Errorf("%w: %w", ErrNotFailed, err)
+		}
+		replayed = sg
+		return o.follow(sg, ord, next, "", now)
+	})
+	if err != nil {
+		return nil, fmt.Errorf("replay saga %s: %w", sagaID, err)
+	}
+	o.logger.WarnContext(ctx, "saga replayed by an operator", slog.String("saga_id", sagaID),
+		slog.String("order_id", replayed.Subject), slog.String("note", note))
+	return replayed, nil
+}
+
+// DeadLetters lists up to limit failed sagas, the longest waiting first.
+func (o *Orchestrator) DeadLetters(ctx context.Context, limit int) ([]postgres.DeadLetter, error) {
+	return o.store.FailedSagas(ctx, limit)
 }

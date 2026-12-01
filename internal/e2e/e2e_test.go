@@ -7,6 +7,7 @@ import (
 	"io"
 	"log/slog"
 	"math/rand/v2"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -37,7 +38,12 @@ type system struct {
 	paymentDB   *sql.DB
 	inventory   *participant.Runtime
 	payment     *participant.Runtime
+	// skew is added to ordersd's clock, so a test can jump past deadlines
+	// instead of waiting for them.
+	skew atomic.Int64
 }
+
+func (s *system) now() time.Time { return time.Now().UTC().Add(time.Duration(s.skew.Load())) }
 
 func start(t *testing.T, stock map[string]int) *system {
 	t.Helper()
@@ -65,7 +71,7 @@ func start(t *testing.T, stock map[string]int) *system {
 	var relay *outbox.Relay
 	s.orders = postgres.NewStore(testdb.New(t, postgres.Migrate), postgres.OnOutbox(func() { relay.Wake() }))
 	relay = outbox.New(s.orders, ordersKafka, quiet, outbox.Options{Interval: 20 * time.Millisecond})
-	s.orch = orchestrator.New(s.orders, quiet)
+	s.orch = orchestrator.New(s.orders, quiet, orchestrator.WithClock(s.now))
 	background(t, relay.Run)
 	consume(t, brokers, ordersKafka, orchestrator.Group, message.TopicSagaReplies, s.orch.HandleReply)
 
@@ -244,5 +250,88 @@ func TestUnderFaults(t *testing.T) {
 	}
 	if l := s.stock(t, "TEA"); l != (inventory.Level{OnHand: units, Reserved: units}) {
 		t.Fatalf("stock %+v, want every unit held once", l)
+	}
+}
+
+// TestPaymentOutage takes paymentd down while an order waits for its
+// authorization. The orchestrator times the command out, retries it with
+// backoff, gives up after the last attempt and compensates: the payment
+// may or may not have been taken, so it is voided as well as the stock
+// released. When paymentd comes back it works through its backlog, the
+// three attempts at the authorization and then the void, in order: the
+// late authorization is undone by the void behind it, and every reply but
+// the void's is stale.
+func TestPaymentOutage(t *testing.T) {
+	s := start(t, map[string]int{"TEA": 5})
+	s.payment.InjectFaults(participant.Faults{FailBefore: 1})
+	o := s.place(t, "cust-1", order.Item{SKU: "TEA", Quantity: 2, UnitPriceMinor: 10_000})
+
+	sagaOf := func() *saga.Saga {
+		sg, err := s.orders.SagaOf(context.Background(), order.Saga.Name, o.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return sg
+	}
+	waitFor := func(what string, ok func(*saga.Saga) bool) *saga.Saga {
+		t.Helper()
+		for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(5 * time.Millisecond) {
+			if sg := sagaOf(); ok(sg) {
+				return sg
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("saga never got to: %s", what)
+			}
+		}
+	}
+	sg := waitFor("pay in flight", func(sg *saga.Saga) bool { return sg.Current == 1 })
+	for sg.State == saga.StateRunning {
+		d, _ := sg.Deadline()
+		s.skew.Store(int64(d.Sub(time.Now().UTC())) + int64(time.Millisecond))
+		if n, err := s.orch.SweepTimeouts(context.Background()); err != nil || n != 1 {
+			t.Fatalf("sweep moved %d, %v", n, err)
+		}
+		sg = sagaOf()
+		if sg.State == saga.StateRunning {
+			// Let the retry out of its backoff before its own deadline: the
+			// outbox holds it on the database's clock, which no skew moves.
+			time.Sleep(order.Saga.Steps[1].RetryDelay(sg.Steps[1].Tries-1) + 100*time.Millisecond)
+		}
+	}
+	if sg.State != saga.StateCompensating || sg.Steps[1].Status != saga.StepCompensating || sg.Steps[1].Attempt != 4 {
+		t.Fatalf("after the last timeout: %s, pay %+v", sg.State, sg.Steps[1])
+	}
+	if l := s.stock(t, "TEA"); l.Reserved != 2 {
+		t.Fatalf("stock %+v: released before the void", l)
+	}
+
+	s.payment.InjectFaults(participant.Faults{})
+	st, sg := s.settled(t, o.ID)
+	if st != order.StatusRejected || sg.Steps[0].Status != saga.StepCompensated || sg.Steps[1].Status != saga.StepCompensated {
+		t.Fatalf("order %s, steps %+v: %s", st, sg.Steps, sg.Reason)
+	}
+	if a, ok := s.authorization(t, o.ID); !ok || a.Status != "voided" {
+		t.Fatalf("authorization %+v %v: the late authorization must end voided", a, ok)
+	}
+	if l := s.stock(t, "TEA"); l != (inventory.Level{OnHand: 5}) {
+		t.Fatalf("stock %+v", l)
+	}
+	var authorizes, voids int
+	if err := s.paymentDB.QueryRowContext(context.Background(), `
+		SELECT count(*) FILTER (WHERE command = $1), count(*) FILTER (WHERE command = $2) FROM inbox`,
+		message.PaymentAuthorize, message.PaymentVoid).Scan(&authorizes, &voids); err != nil {
+		t.Fatal(err)
+	}
+	if authorizes != 3 || voids != 1 {
+		t.Fatalf("paymentd handled %d authorizations and %d voids, want 3 and 1", authorizes, voids)
+	}
+	timedOut := 0
+	for _, e := range sg.Timeline {
+		if e.Kind == saga.EventStepTimedOut {
+			timedOut++
+		}
+	}
+	if timedOut != 3 {
+		t.Fatalf("%d step_timed_out events, want 3", timedOut)
 	}
 }

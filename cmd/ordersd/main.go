@@ -3,6 +3,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"os"
@@ -21,10 +22,37 @@ import (
 )
 
 func main() {
+	run := run
+	if len(os.Args) > 1 {
+		run = admin
+	}
 	if err := run(); err != nil {
 		fmt.Fprintln(os.Stderr, "ordersd:", err)
+		if errors.Is(err, errUsage) {
+			fmt.Fprintln(os.Stderr, adminUsage)
+		}
 		os.Exit(1)
 	}
+}
+
+// admin runs an operator command (ordersd sagas ...) with the daemon's
+// configuration and exits.
+func admin() error {
+	cfg, err := config.Load(config.Orders)
+	if err != nil {
+		return err
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	ctx, cancel := context.WithTimeout(ctx, time.Minute)
+	defer cancel()
+	db, err := postgres.Open(ctx, cfg.DatabaseURL, 2)
+	if err != nil {
+		return err
+	}
+	defer db.Close()
+	logger := service.NewLogger(os.Stderr, cfg.LogLevel, string(cfg.Service))
+	return runAdmin(ctx, orchestrator.New(postgres.NewStore(db), logger), os.Args[1:], os.Stdout)
 }
 
 func run() error {
@@ -111,6 +139,15 @@ func run() error {
 	// Inbox entries are kept a week, well beyond the retention of
 	// saga.replies, so no reply can be replayed after its entry is gone.
 	go orch.PruneInbox(ctx, 7*24*time.Hour, time.Hour)
+	// The sweeper retries commands whose reply never came and, once their
+	// attempts are spent, compensates; with several instances each sweeps,
+	// and the saga's row lock lets one of them move a given saga.
+	sweepDone := make(chan struct{})
+	go func() {
+		defer close(sweepDone)
+		orch.RunTimeouts(ctx, cfg.TimeoutSweep)
+	}()
+	defer func() { <-sweepDone }()
 
 	srv := service.New(logger, service.Options{
 		Addr:            cfg.HTTPAddr,

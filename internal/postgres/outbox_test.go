@@ -200,7 +200,7 @@ func TestPruneKeepsUnpublishedRows(t *testing.T) {
 	if _, err := s.db.ExecContext(context.Background(), `UPDATE outbox SET published_at = now() - interval '2 days' WHERE published_at IS NOT NULL`); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.db.ExecContext(context.Background(), `UPDATE outbox SET created_at = now() - interval '3 days'`); err != nil {
+	if _, err := s.db.ExecContext(context.Background(), `UPDATE outbox SET created_at = now() - interval '3 days', available_at = now() - interval '3 days'`); err != nil {
 		t.Fatal(err)
 	}
 	n, err := s.PruneOutbox(ctx, 24*time.Hour)

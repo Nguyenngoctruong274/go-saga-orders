@@ -48,31 +48,62 @@ func (s *Store) ProcessReply(ctx context.Context, messageID, sagaID string, deci
 		if n, _ := res.RowsAffected(); n == 0 {
 			return fmt.Errorf("process reply %s: %w", messageID, ErrDuplicate)
 		}
-		sg, err := s.loadSaga(ctx, tx, `WHERE id = $1 FOR UPDATE`, sagaID)
+		out, err = decideLocked(ctx, tx, s, sagaID, decide)
 		if err != nil {
 			return fmt.Errorf("process reply %s: %w", messageID, err)
 		}
-		o, err := getOrder(ctx, tx, sg.Subject, "")
-		if err != nil {
-			return fmt.Errorf("process reply %s: %w", messageID, err)
-		}
-		read := sg.Version
-		out, err = decide(sg, o)
-		if err != nil {
-			return err
-		}
-		if sg.Version == read {
-			if len(out) > 0 {
-				return fmt.Errorf("process reply %s: %d records without a transition", messageID, len(out))
-			}
-			return nil
-		}
-		return saveSagaTx(ctx, tx, sg, read, out)
+		return nil
 	})
 	if err == nil && len(out) > 0 && s.onOutbox != nil {
 		s.onOutbox()
 	}
 	return err
+}
+
+// UpdateSaga runs decide on saga sagaID under a row lock, in one
+// transaction with the transition it makes and the records it returns.
+// It is ProcessReply for transitions that no message caused: a timeout
+// found by the sweeper, an operator's replay. An error from decide rolls
+// back and is returned as is.
+func (s *Store) UpdateSaga(ctx context.Context, sagaID string, decide Decide) error {
+	var out []message.Record
+	err := s.inTxDeferred(ctx, "update saga", func(tx *sql.Tx) error {
+		var err error
+		out, err = decideLocked(ctx, tx, s, sagaID, decide)
+		return err
+	})
+	if err == nil && len(out) > 0 && s.onOutbox != nil {
+		s.onOutbox()
+	}
+	return err
+}
+
+// decideLocked locks saga sagaID, hands it with its order to decide and
+// saves the transition, if decide made one.
+func decideLocked(ctx context.Context, tx *sql.Tx, s *Store, sagaID string, decide Decide) ([]message.Record, error) {
+	sg, err := s.loadSaga(ctx, tx, `WHERE id = $1 FOR UPDATE`, sagaID)
+	if err != nil {
+		return nil, err
+	}
+	o, err := getOrder(ctx, tx, sg.Subject, "")
+	if err != nil {
+		return nil, err
+	}
+	read := sg.Version
+	out, err := decide(sg, o)
+	if err != nil {
+		return nil, err
+	}
+	if sg.Version == read {
+		if len(out) > 0 {
+			return nil, fmt.Errorf("saga %s: %d records without a transition", sagaID, len(out))
+		}
+		return nil, nil
+	}
+	if err := saveSagaTx(ctx, tx, sg, read, out); err != nil {
+		return nil, err
+	}
+	return out, nil
 }
 
 // PruneInbox deletes inbox entries older than olderThan and returns how

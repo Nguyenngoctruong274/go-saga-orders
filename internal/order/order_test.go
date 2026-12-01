@@ -95,6 +95,28 @@ func TestStartSendsTheReservation(t *testing.T) {
 	}
 }
 
+func TestRetriedCommandsAreHeldBack(t *testing.T) {
+	o, _ := New(tea, "order-1", t0)
+	s, recs, err := Start(o, "saga-1", t0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if recs[0].Delay != 0 {
+		t.Fatalf("first reservation held back %v", recs[0].Delay)
+	}
+	cmd, err := s.Apply(saga.Reply{SagaID: "saga-1", Step: "reserve", Attempt: 1, Outcome: saga.OutcomeRetry}, t0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	recs, err = Records(*cmd, o, "reply-1", t0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(recs) != 1 || recs[0].Delay != Saga.Steps[0].Backoff || recs[0].Delay == 0 {
+		t.Fatalf("retry records %+v, want one held back for the reserve's backoff", recs)
+	}
+}
+
 func TestEveryCommandHasItsPayload(t *testing.T) {
 	o, _ := New(tea, "order-1", t0)
 	for _, st := range Saga.Steps {

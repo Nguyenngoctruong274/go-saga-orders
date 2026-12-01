@@ -41,6 +41,7 @@ func TestLoadDefaults(t *testing.T) {
 				PaymentLimitMinor: 10_000_000,
 				ShutdownTimeout:   15 * time.Second,
 				LogLevel:          slog.LevelInfo,
+				TimeoutSweep:      time.Second,
 			}
 			if !reflect.DeepEqual(cfg, want) {
 				t.Fatalf("got %+v, want %+v", cfg, want)
@@ -62,6 +63,7 @@ func TestLoadOverrides(t *testing.T) {
 		"SAGA_FAULT_DROP_REPLY_RATE": "0",
 		"SAGA_SHUTDOWN_TIMEOUT":      "30s",
 		"SAGA_SHUTDOWN_DRAIN":        "5s",
+		"SAGA_TIMEOUT_SWEEP":         "250ms",
 		"SAGA_LOG_LEVEL":             "DEBUG",
 	}))
 	if err != nil {
@@ -79,6 +81,7 @@ func TestLoadOverrides(t *testing.T) {
 		FaultFailRate:     0.25,
 		ShutdownTimeout:   30 * time.Second,
 		ShutdownDrain:     5 * time.Second,
+		TimeoutSweep:      250 * time.Millisecond,
 		LogLevel:          slog.LevelDebug,
 	}
 	if !reflect.DeepEqual(cfg, want) {
@@ -120,6 +123,8 @@ func TestLoadInvalid(t *testing.T) {
 		{"shutdown timeout zero", with("SAGA_SHUTDOWN_TIMEOUT", "0"), "SAGA_SHUTDOWN_TIMEOUT"},
 		{"shutdown timeout text", with("SAGA_SHUTDOWN_TIMEOUT", "soon"), "SAGA_SHUTDOWN_TIMEOUT"},
 		{"shutdown drain negative", with("SAGA_SHUTDOWN_DRAIN", "-1s"), "SAGA_SHUTDOWN_DRAIN"},
+		{"timeout sweep too fast", with("SAGA_TIMEOUT_SWEEP", "1ms"), "SAGA_TIMEOUT_SWEEP"},
+		{"timeout sweep not a duration", with("SAGA_TIMEOUT_SWEEP", "often"), "SAGA_TIMEOUT_SWEEP"},
 		{"log level", with("SAGA_LOG_LEVEL", "verbose"), `SAGA_LOG_LEVEL: unsupported level "verbose"`},
 		{"log level slog syntax", with("SAGA_LOG_LEVEL", "INFO+2"), "SAGA_LOG_LEVEL"},
 	}

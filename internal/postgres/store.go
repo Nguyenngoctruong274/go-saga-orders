@@ -141,11 +141,19 @@ func saveSagaTx(ctx context.Context, tx *sql.Tx, sg *saga.Saga, readVersion int,
 	if err := appendEvents(ctx, tx, sg, stored); err != nil {
 		return err
 	}
-	if sg.Terminal() {
-		if _, err := tx.ExecContext(ctx, `UPDATE orders SET status = $2, updated_at = $3 WHERE id = $1`,
-			sg.Subject, string(order.StatusOf(sg.State)), sg.UpdatedAt); err != nil {
-			return fmt.Errorf("save saga %s: order status: %w", sg.ID, err)
-		}
+	// The order follows its saga: confirmed, rejected or failed when it
+	// ends, and pending again while an operator's replay runs.
+	if _, err := tx.ExecContext(ctx, `UPDATE orders SET status = $2, updated_at = $3 WHERE id = $1 AND status <> $2`,
+		sg.Subject, string(order.StatusOf(sg.State)), sg.UpdatedAt); err != nil {
+		return fmt.Errorf("save saga %s: order status: %w", sg.ID, err)
+	}
+	// A command still held back for its backoff is superseded by any
+	// later transition (an abort, say): its attempt can no longer be
+	// answered, so it is withdrawn rather than sent after the newer
+	// command. Rows already due stay and go first, in id order.
+	if _, err := tx.ExecContext(ctx, `
+			DELETE FROM outbox WHERE saga_id = $1 AND published_at IS NULL AND available_at > now()`, sg.ID); err != nil {
+		return fmt.Errorf("save saga %s: withdraw held commands: %w", sg.ID, err)
 	}
 	return insertOutbox(ctx, tx, sg.ID, out)
 }
@@ -302,9 +310,13 @@ func insertOutbox(ctx context.Context, tx *sql.Tx, sagaID string, out []message.
 		if err != nil {
 			return fmt.Errorf("outbox: %w", err)
 		}
+		if r.Delay < 0 {
+			return fmt.Errorf("outbox: negative delay %v", r.Delay)
+		}
 		if _, err := tx.ExecContext(ctx, `
-			INSERT INTO outbox (saga_id, topic, key, value, headers) VALUES ($1, $2, $3, $4, $5)`,
-			sagaID, r.Topic, r.Key, r.Value, hs); err != nil {
+			INSERT INTO outbox (saga_id, topic, key, value, headers, available_at)
+			VALUES ($1, $2, $3, $4, $5, now() + $6 * interval '1 microsecond')`,
+			sagaID, r.Topic, r.Key, r.Value, hs, r.Delay.Microseconds()); err != nil {
 			return fmt.Errorf("outbox: %w", err)
 		}
 	}

@@ -2,6 +2,7 @@ package orchestrator
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"io"
 	"log/slog"
@@ -24,14 +25,33 @@ var spec = order.Spec{CustomerID: "cust-1", Currency: "VND", Items: []order.Item
 }}
 
 type fixture struct {
+	db    *sql.DB
 	store *postgres.Store
 	orch  *Orchestrator
 }
 
 func newFixture(t *testing.T) *fixture {
 	t.Helper()
-	st := postgres.NewStore(testdb.New(t, postgres.Migrate))
-	return &fixture{store: st, orch: New(st, quiet)}
+	db := testdb.New(t, postgres.Migrate)
+	st := postgres.NewStore(db)
+	return &fixture{db: db, store: st, orch: New(st, quiet)}
+}
+
+// held asserts that nothing is due in the outbox but n commands wait out
+// their backoff, then ends the wait, as if the backoff had passed.
+func (f *fixture) held(t *testing.T, n int) {
+	t.Helper()
+	if got := f.sent(t); len(got) != 0 {
+		t.Fatalf("%d commands sent at once, want them held back for their backoff", len(got))
+	}
+	res, err := f.db.ExecContext(context.Background(),
+		`UPDATE outbox SET available_at = now() WHERE published_at IS NULL AND available_at > now()`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := res.RowsAffected(); got != int64(n) {
+		t.Fatalf("%d commands held back, want %d", got, n)
+	}
 }
 
 // sent drains the outbox and returns the commands queued since the last
@@ -181,6 +201,7 @@ func TestDuplicateAndStaleRepliesChangeNothing(t *testing.T) {
 	reserve := f.only(t, message.InventoryReserve)
 	retry := answer(t, reserve, saga.OutcomeRetry, "busy")
 	f.handle(t, retry)
+	f.held(t, 1)
 	second := f.only(t, message.InventoryReserve)
 	if second.Attempt != 2 {
 		t.Fatalf("retry sent attempt %d", second.Attempt)
@@ -233,6 +254,7 @@ func TestConcurrentRepliesToOneSagaAreSerialised(t *testing.T) {
 	f.place(t)
 	reserve := f.only(t, message.InventoryReserve)
 	f.handle(t, answer(t, reserve, saga.OutcomeRetry, ""))
+	f.held(t, 1)
 	second := f.only(t, message.InventoryReserve)
 
 	var wg sync.WaitGroup

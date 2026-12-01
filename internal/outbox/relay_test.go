@@ -101,8 +101,19 @@ func TestRelayDeliversTheOutboxToKafka(t *testing.T) {
 	if len(seen) != orders {
 		t.Fatalf("published for %d sagas, want %d", len(seen), orders)
 	}
-	if n, _, err := store.OutboxBacklog(ctx); err != nil || n != 0 {
-		t.Fatalf("backlog after relaying = %d, %v", n, err)
+	// The relay marks rows after the broker acknowledged them, so a reader
+	// can see the records a moment before the marks commit.
+	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(5 * time.Millisecond) {
+		n, _, err := store.OutboxBacklog(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if n == 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("backlog after relaying = %d", n)
+		}
 	}
 }
 

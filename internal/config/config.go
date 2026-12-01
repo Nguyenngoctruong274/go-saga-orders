@@ -56,6 +56,10 @@ type Config struct {
 	ShutdownDrain time.Duration
 	LogLevel      slog.Level
 
+	// TimeoutSweep (ordersd) is how often overdue commands are looked
+	// for. A lost reply is noticed at most this long after its deadline.
+	TimeoutSweep time.Duration
+
 	// InitialStock (inventoryd) sets stock levels at start: SKU to units.
 	// Empty leaves the stock table as it is.
 	InitialStock map[string]int
@@ -89,6 +93,7 @@ func load(svc Service, getenv func(string) string) (Config, error) {
 		PaymentLimitMinor: 10_000_000,
 		ShutdownTimeout:   15 * time.Second,
 		LogLevel:          slog.LevelInfo,
+		TimeoutSweep:      time.Second,
 	}
 
 	var errs []error
@@ -139,6 +144,15 @@ func load(svc Service, getenv func(string) string) (Config, error) {
 			errs = append(errs, errors.New("SAGA_SHUTDOWN_DRAIN: must be a non-negative duration"))
 		} else {
 			cfg.ShutdownDrain = d
+		}
+	}
+
+	if raw := getenv("SAGA_TIMEOUT_SWEEP"); raw != "" {
+		d, err := time.ParseDuration(raw)
+		if err != nil || d < 10*time.Millisecond {
+			errs = append(errs, errors.New("SAGA_TIMEOUT_SWEEP: must be a duration of at least 10ms"))
+		} else {
+			cfg.TimeoutSweep = d
 		}
 	}
 
