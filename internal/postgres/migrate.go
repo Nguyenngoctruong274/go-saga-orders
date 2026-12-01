@@ -32,6 +32,13 @@ func Migrate(ctx context.Context, db *sql.DB) error {
 	return migrate(ctx, db, migrationFS)
 }
 
+// ApplyMigrations runs the migrations/*.sql of fsys the same way: the
+// participants (inventoryd, paymentd) keep their schemas in their own
+// packages and their own databases, and share this runner.
+func ApplyMigrations(ctx context.Context, db *sql.DB, fsys fs.FS) error {
+	return migrate(ctx, db, fsys)
+}
+
 func migrate(ctx context.Context, db *sql.DB, fsys fs.FS) error {
 	migrations, err := loadMigrations(fsys)
 	if err != nil {
