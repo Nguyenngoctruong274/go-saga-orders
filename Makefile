@@ -50,7 +50,21 @@ up: ## Start local dependencies (PostgreSQL, Redpanda)
 
 .PHONY: down
 down: ## Stop everything and drop the volumes
-	docker compose down -v
+	docker compose --profile stack down -v
+
+.PHONY: stack
+stack: ## Run the whole stack in Docker: dependencies, the three daemons, Prometheus (:9090)
+	docker compose --profile stack build ordersd
+	docker compose --profile stack up -d --wait
+
+.PHONY: smoke
+smoke: ## Place orders against a running stack and check outcomes, metrics and Prometheus
+	PROMETHEUS_URL=http://localhost:9090 sh scripts/smoke.sh
+
+.PHONY: rules
+rules: ## Check the Prometheus config and run the alert rule tests (needs promtool)
+	promtool check config deploy/prometheus/prometheus.yml
+	promtool test rules deploy/prometheus/alerts_test.yml
 
 .PHONY: bench
 bench: ## Run the in-memory benchmarks (saga, messages, metrics)

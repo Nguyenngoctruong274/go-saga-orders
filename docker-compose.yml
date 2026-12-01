@@ -6,6 +6,17 @@
 #   redpanda   Kafka API on localhost:19092 from the host, redpanda:9092
 #              from other containers; admin API on :9644
 #
+# `make stack` (docker compose --profile stack build ordersd, then up)
+# adds the three daemons, one image built from the Dockerfile, and
+# Prometheus with the alert rules:
+#
+#   ordersd     localhost:8080   API, /metrics
+#   inventoryd  localhost:8081   /metrics
+#   paymentd    localhost:8082   /metrics
+#   prometheus  localhost:9090   targets, rules, alerts
+#
+# SAGA_MODE and SAGA_ADMIN_TOKEN are read from the shell (empty token: no
+# operator API). scripts/smoke.sh drives the stack end to end; CI runs it.
 # Credentials here are for local use only.
 services:
   postgres:
@@ -46,6 +57,71 @@ services:
       interval: 5s
       timeout: 3s
       retries: 20
+
+  ordersd:
+    profiles: [stack]
+    build: .
+    image: go-saga-orders:local
+    entrypoint: ["/ordersd"]
+    environment: &daemon-env
+      SAGA_DATABASE_URL: postgres://saga:saga@postgres:5432/orders?sslmode=disable
+      SAGA_KAFKA_BROKERS: redpanda:9092
+      SAGA_MODE: ${SAGA_MODE:-orchestration}
+      # From the shell, never from this file; empty leaves the operator
+      # API out. The participants ignore it.
+      SAGA_ADMIN_TOKEN: ${SAGA_ADMIN_TOKEN:-}
+      SAGA_SHUTDOWN_DRAIN: 2s
+    ports:
+      - "8080:8080"
+    depends_on: &deps
+      postgres:
+        condition: service_healthy
+      redpanda:
+        condition: service_healthy
+
+  inventoryd:
+    profiles: [stack]
+    # The image ordersd builds; build it first (make stack does).
+    image: go-saga-orders:local
+    pull_policy: never
+    entrypoint: ["/inventoryd"]
+    environment:
+      <<: *daemon-env
+      SAGA_DATABASE_URL: postgres://saga:saga@postgres:5432/inventory?sslmode=disable
+      SAGA_INVENTORY_STOCK: TEA-1=1000,CUP-9=500
+    ports:
+      - "8081:8081"
+    depends_on:
+      <<: *deps
+      ordersd:
+        condition: service_started
+
+  paymentd:
+    profiles: [stack]
+    # The image ordersd builds; build it first (make stack does).
+    image: go-saga-orders:local
+    pull_policy: never
+    entrypoint: ["/paymentd"]
+    environment:
+      <<: *daemon-env
+      SAGA_DATABASE_URL: postgres://saga:saga@postgres:5432/payment?sslmode=disable
+    ports:
+      - "8082:8082"
+    depends_on:
+      <<: *deps
+      ordersd:
+        condition: service_started
+
+  prometheus:
+    profiles: [stack]
+    image: prom/prometheus:v2.55.1
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.retention.time=2d
+    ports:
+      - "9090:9090"
+    volumes:
+      - ./deploy/prometheus:/etc/prometheus:ro
 
 volumes:
   pgdata:

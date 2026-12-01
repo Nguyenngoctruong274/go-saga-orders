@@ -63,6 +63,33 @@ jobs:
     steps:
       - uses: actions/checkout@v5
       - name: Validate compose file
-        run: docker compose config -q
+        run: docker compose --profile stack config -q
+      - name: Check the Prometheus config and test the alert rules
+        run: |
+          docker run --rm -v "$PWD/deploy/prometheus:/etc/prometheus:ro" --entrypoint promtool \
+            prom/prometheus:v2.55.1 check config /etc/prometheus/prometheus.yml
+          docker run --rm -v "$PWD/deploy/prometheus:/etc/prometheus:ro" -w /etc/prometheus --entrypoint promtool \
+            prom/prometheus:v2.55.1 test rules alerts_test.yml
       - name: Build image
         run: docker build -t go-saga-orders:ci .
+
+  # The whole stack in Docker, driven end to end in both modes.
+  stack:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+      - name: Build
+        run: docker compose --profile stack build ordersd
+      - name: Orchestration
+        run: |
+          docker compose --profile stack up -d --wait
+          PROMETHEUS_URL=http://localhost:9090 sh scripts/smoke.sh
+      - name: Choreography
+        run: |
+          docker compose --profile stack down -v
+          SAGA_MODE=choreography docker compose --profile stack up -d --wait
+          sh scripts/smoke.sh
+      - name: Logs
+        if: failure()
+        run: docker compose --profile stack logs --no-color --tail 200

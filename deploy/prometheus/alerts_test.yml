@@ -1,0 +1,119 @@
+# promtool test rules deploy/prometheus/alerts_test.yml (CI runs it):
+# the alerts fire when they should and stay quiet when they should not.
+rule_files:
+  - alerts.yml
+
+evaluation_interval: 15s
+
+tests:
+  - name: a failed saga pages after a minute, and stops once replayed
+    interval: 15s
+    input_series:
+      - series: saga_failed{job="ordersd"}
+        values: "0 0 1 1 1 1 1 1 0 0"
+    alert_rule_test:
+      - eval_time: 30s
+        alertname: SagaDeadLettered
+        exp_alerts: []
+      - eval_time: 105s
+        alertname: SagaDeadLettered
+        exp_alerts:
+          - exp_labels: {severity: page, job: ordersd}
+            exp_annotations:
+              summary: "1 saga(s) failed and wait for an operator"
+              description: >-
+                A compensation was refused or kept timing out: stock or money may
+                be held for an order that will not complete. List them with
+                `ordersd sagas failed` (or GET /v1/sagas?state=failed), fix the
+                cause, then `ordersd sagas replay <id> "<who, why>"`.
+      - eval_time: 135s
+        alertname: SagaDeadLettered
+        exp_alerts: []
+
+  - name: a stalled outbox pages; a brief backlog does not
+    interval: 30s
+    input_series:
+      - series: outbox_oldest_seconds{job="ordersd"}
+        values: "0 5 0 45 75 105 135 165 195"
+    alert_rule_test:
+      - eval_time: 60s
+        alertname: OutboxStalled
+        exp_alerts: []
+      - eval_time: 4m
+        alertname: OutboxStalled
+        exp_alerts:
+          - exp_labels: {severity: page, job: ordersd}
+            exp_annotations:
+              summary: "ordersd's outbox has not been published for 3m 15s"
+              description: >-
+                Commands are written but not reaching Kafka, so every order in
+                flight is stuck. Check the relay's logs and Kafka; the rows are
+                safe and go out in order once the broker is back.
+
+  - name: sagas in flight with none finishing pages after 15 minutes
+    interval: 1m
+    input_series:
+      - series: saga_in_flight{job="ordersd"}
+        values: "3x60"
+      # Sagas finish for 15 minutes, then stop.
+      - series: saga_finished_total{job="ordersd",state="completed"}
+        values: "0+5x15 75x45"
+    alert_rule_test:
+      - eval_time: 25m
+        alertname: SagasNotFinishing
+        exp_alerts: []
+      - eval_time: 50m
+        alertname: SagasNotFinishing
+        exp_alerts:
+          - exp_labels: {severity: page, job: ordersd}
+            exp_annotations:
+              summary: "3 saga(s) in flight and none finished in 15 minutes"
+              description: >-
+                Replies are not coming back or not being applied. Check the
+                participants, the reply consumer's lag and kafka_handler_retries_total.
+
+  - name: sagas that keep finishing do not page
+    interval: 1m
+    input_series:
+      - series: saga_in_flight{job="ordersd"}
+        values: "3x40"
+      - series: saga_finished_total{job="ordersd",state="completed"}
+        values: "0+5x40"
+    alert_rule_test:
+      - eval_time: 35m
+        alertname: SagasNotFinishing
+        exp_alerts: []
+
+  - name: dead letters open a ticket at once
+    interval: 1m
+    input_series:
+      - series: kafka_dead_letters_total{job="ordersd",topic="saga.replies"}
+        values: "0 0 1 1"
+    alert_rule_test:
+      - eval_time: 1m
+        alertname: KafkaDeadLetters
+        exp_alerts: []
+      - eval_time: 3m
+        alertname: KafkaDeadLetters
+        exp_alerts:
+          - exp_labels: {severity: ticket, job: ordersd, topic: saga.replies}
+            exp_annotations:
+              summary: "ordersd dead-lettered records from saga.replies"
+              description: >-
+                Records that can never be handled went to saga.replies.dlq,
+                with the error in the dlq-error header. A bug or a bad producer.
+
+  - name: more than 1% of 5xx pages
+    interval: 1m
+    input_series:
+      - series: http_requests_total{job="ordersd",route="POST /v1/orders",code="201"}
+        values: "0+100x20"
+      - series: http_requests_total{job="ordersd",route="POST /v1/orders",code="500"}
+        values: "0+5x20"
+    alert_rule_test:
+      - eval_time: 15m
+        alertname: HTTPErrors
+        exp_alerts:
+          - exp_labels: {severity: page, job: ordersd}
+            exp_annotations:
+              summary: "ordersd answers more than 1% of requests with a 5xx"
