@@ -22,6 +22,9 @@ var (
 	// ErrConflict: the saga changed since it was read (optimistic lock),
 	// or an order with this id already exists. Reload and decide again.
 	ErrConflict = errors.New("conflict")
+	// ErrDuplicateKey: the customer already placed an order with this
+	// idempotency key. Look it up with OrderByKey.
+	ErrDuplicateKey = errors.New("idempotency key already used")
 )
 
 // Store keeps orders, sagas and the outbox.
@@ -73,9 +76,14 @@ func (s *Store) CreateOrder(ctx context.Context, o order.Order, sg *saga.Saga, o
 	}
 	return s.inTx(ctx, "create order", out, func(tx *sql.Tx) error {
 		if _, err := tx.ExecContext(ctx, `
-			INSERT INTO orders (id, customer_id, items, amount_minor, currency, status, created_at, updated_at)
-			VALUES ($1, $2, $3, $4, $5, $6, $7, $7)`,
-			o.ID, o.CustomerID, items, o.AmountMinor, o.Currency, string(o.Status), o.CreatedAt); err != nil {
+			INSERT INTO orders (id, customer_id, items, amount_minor, currency, status, idempotency_key, fingerprint, created_at, updated_at)
+			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $9)`,
+			o.ID, o.CustomerID, items, o.AmountMinor, o.Currency, string(o.Status),
+			nullString(o.IdempotencyKey), nullString(o.Fingerprint), o.CreatedAt); err != nil {
+			var pqErr *pq.Error
+			if errors.As(err, &pqErr) && pqErr.Code == "23505" && pqErr.Constraint == "orders_idempotency" {
+				return fmt.Errorf("create order %s: %w", o.ID, ErrDuplicateKey)
+			}
 			return fmt.Errorf("create order %s: %w", o.ID, mapConflict(err))
 		}
 		deadline, _ := sg.Deadline()
@@ -171,24 +179,36 @@ func (s *Store) GetOrder(ctx context.Context, id string) (order.Order, error) {
 }
 
 func getOrder(ctx context.Context, q querier, id, lock string) (order.Order, error) {
+	return scanOrder(q.QueryRowContext(ctx, `SELECT `+orderColumns+` FROM orders WHERE id = $1`+lock, id), id)
+}
+
+// OrderByKey returns the order customer placed with idempotency key key.
+func (s *Store) OrderByKey(ctx context.Context, customerID, key string) (order.Order, error) {
+	return scanOrder(s.db.QueryRowContext(ctx, `
+		SELECT `+orderColumns+` FROM orders WHERE customer_id = $1 AND idempotency_key = $2`, customerID, key),
+		"with key "+key)
+}
+
+const orderColumns = `id, customer_id, items, amount_minor, currency, status,
+	coalesce(idempotency_key, ''), coalesce(fingerprint, ''), created_at, updated_at`
+
+func scanOrder(row *sql.Row, what string) (order.Order, error) {
 	var (
 		o      order.Order
 		items  []byte
 		status string
 	)
-	err := q.QueryRowContext(ctx, `
-		SELECT id, customer_id, items, amount_minor, currency, status, created_at, updated_at
-		FROM orders WHERE id = $1`+lock, id).
-		Scan(&o.ID, &o.CustomerID, &items, &o.AmountMinor, &o.Currency, &status, &o.CreatedAt, &o.UpdatedAt)
+	err := row.Scan(&o.ID, &o.CustomerID, &items, &o.AmountMinor, &o.Currency, &status,
+		&o.IdempotencyKey, &o.Fingerprint, &o.CreatedAt, &o.UpdatedAt)
 	if errors.Is(err, sql.ErrNoRows) {
-		return o, fmt.Errorf("order %s: %w", id, ErrNotFound)
+		return o, fmt.Errorf("order %s: %w", what, ErrNotFound)
 	}
 	if err != nil {
-		return o, fmt.Errorf("order %s: %w", id, err)
+		return o, fmt.Errorf("order %s: %w", what, err)
 	}
 	o.Status = order.Status(status)
 	if err := json.Unmarshal(items, &o.Items); err != nil {
-		return o, fmt.Errorf("order %s: items: %w", id, err)
+		return o, fmt.Errorf("order %s: items: %w", what, err)
 	}
 	return o, nil
 }
@@ -348,6 +368,8 @@ func (s *Store) inTx(ctx context.Context, op string, out []message.Record, fn fu
 }
 
 func nullTime(t time.Time) sql.NullTime { return sql.NullTime{Time: t, Valid: !t.IsZero()} }
+
+func nullString(v string) sql.NullString { return sql.NullString{String: v, Valid: v != ""} }
 
 // mapConflict turns a unique violation into ErrConflict.
 func mapConflict(err error) error {

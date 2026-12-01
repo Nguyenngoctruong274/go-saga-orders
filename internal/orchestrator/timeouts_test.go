@@ -213,3 +213,96 @@ func TestRunTimeoutsSweepsOnItsOwn(t *testing.T) {
 		}
 	}
 }
+
+func TestIdempotentPlaceOrder(t *testing.T) {
+	f := newFixture(t)
+	ctx := context.Background()
+	keyed := spec
+	keyed.IdempotencyKey = "checkout-42"
+	first, err := f.orch.PlaceOrder(ctx, keyed)
+	if err != nil || first.Existing {
+		t.Fatalf("first = %+v, %v", first, err)
+	}
+	reserve := f.only(t, message.InventoryReserve)
+	// A retry, even after the order moved on, returns it as it is now and
+	// queues nothing.
+	f.handle(t, answer(t, reserve, saga.OutcomeFailed, "out of stock"))
+	again, err := f.orch.PlaceOrder(ctx, keyed)
+	if err != nil || !again.Existing || again.Order.ID != first.Order.ID || again.Order.Status != order.StatusRejected || again.Saga.ID != first.Saga.ID {
+		t.Fatalf("retry = %+v, %v", again, err)
+	}
+	if got := f.sent(t); len(got) != 0 {
+		t.Fatalf("a retried request queued %d commands", len(got))
+	}
+	// The same key for a different order is refused.
+	changed := keyed
+	changed.Items = []order.Item{{SKU: "TEA-1", Quantity: 3, UnitPriceMinor: 45_000}}
+	if _, err := f.orch.PlaceOrder(ctx, changed); !errors.Is(err, ErrKeyReused) {
+		t.Fatalf("reused key: %v", err)
+	}
+
+	// Concurrent identical requests: one order.
+	racing := spec
+	racing.IdempotencyKey = "checkout-race"
+	var (
+		wg  sync.WaitGroup
+		mu  sync.Mutex
+		ids = map[string]int{}
+	)
+	for range 8 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			p, err := f.orch.PlaceOrder(ctx, racing)
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			mu.Lock()
+			ids[p.Order.ID]++
+			mu.Unlock()
+		}()
+	}
+	wg.Wait()
+	if len(ids) != 1 {
+		t.Fatalf("8 racing requests placed %d orders", len(ids))
+	}
+	if got := f.sent(t); len(got) != 1 {
+		t.Fatalf("8 racing requests queued %d reservations", len(got))
+	}
+}
+
+func TestAbort(t *testing.T) {
+	f := newFixture(t)
+	ctx := context.Background()
+	ord := f.place(t)
+	f.handle(t, answer(t, f.only(t, message.InventoryReserve), saga.OutcomeSucceeded, ""))
+	pay := f.only(t, message.PaymentAuthorize)
+
+	if _, err := f.orch.Abort(ctx, "x", ""); err == nil {
+		t.Fatal("an abort without a reason was accepted")
+	}
+	_, sg := f.status(t, ord.ID)
+	aborted, err := f.orch.Abort(ctx, sg.ID, "support: customer cancelled by phone")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if aborted.State != saga.StateCompensating || aborted.Steps[1].Status != saga.StepCompensating {
+		t.Fatalf("aborted saga %s, pay %+v", aborted.State, aborted.Steps[1])
+	}
+	// The payment's outcome is unknown, so it is voided first.
+	void := f.only(t, message.PaymentVoid)
+	f.handle(t, answer(t, pay, saga.OutcomeSucceeded, "")) // stale now
+	f.handle(t, answer(t, void, saga.OutcomeSucceeded, ""))
+	f.handle(t, answer(t, f.only(t, message.InventoryRelease), saga.OutcomeSucceeded, ""))
+	st, sg := f.status(t, ord.ID)
+	if st != order.StatusRejected || sg.Reason != "aborted: support: customer cancelled by phone" {
+		t.Fatalf("order %s, reason %q", st, sg.Reason)
+	}
+	if _, err := f.orch.Abort(ctx, sg.ID, "again"); !errors.Is(err, ErrNotAbortable) {
+		t.Fatalf("abort of a finished saga: %v", err)
+	}
+	if _, err := f.orch.Abort(ctx, "no-such-saga", "x"); !errors.Is(err, postgres.ErrNotFound) {
+		t.Fatalf("abort of an unknown saga: %v", err)
+	}
+}

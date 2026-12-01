@@ -31,6 +31,11 @@ type Store interface {
 	UpdateSaga(ctx context.Context, sagaID string, decide postgres.Decide) error
 	DueSagas(ctx context.Context, now time.Time, limit int) ([]string, error)
 	FailedSagas(ctx context.Context, limit int) ([]postgres.DeadLetter, error)
+	OrderByKey(ctx context.Context, customerID, key string) (order.Order, error)
+	GetOrder(ctx context.Context, id string) (order.Order, error)
+	LoadSaga(ctx context.Context, id string) (*saga.Saga, error)
+	SagaOf(ctx context.Context, definition, subject string) (*saga.Saga, error)
+	ListSagas(ctx context.Context, f postgres.SagaFilter) ([]postgres.SagaSummary, postgres.SagaCursor, error)
 }
 
 // Orchestrator places orders and applies replies.
@@ -60,25 +65,125 @@ func New(store Store, logger *slog.Logger, opts ...Option) *Orchestrator {
 	return o
 }
 
+// Placed is the result of PlaceOrder.
+type Placed struct {
+	Order order.Order
+	Saga  *saga.Saga
+	// Existing is true when the request repeated an idempotency key: the
+	// order was placed by an earlier request and nothing new was done.
+	Existing bool
+}
+
+// ErrKeyReused: an idempotency key the customer already used for a
+// different order.
+var ErrKeyReused = errors.New("idempotency key already used for a different order")
+
 // PlaceOrder validates spec, creates the order and its saga, and queues
 // the first command, in one transaction. The relay publishes the command;
 // the order's outcome arrives later, as replies come in.
-func (o *Orchestrator) PlaceOrder(ctx context.Context, spec order.Spec) (order.Order, *saga.Saga, error) {
+//
+// With an idempotency key, a repeat of a request (a client retrying after
+// a timeout) returns the order the first one placed, whatever became of
+// it; the same key with a different order is ErrKeyReused. Two identical
+// requests racing are settled by the unique index: the loser finds the
+// winner's order.
+func (o *Orchestrator) PlaceOrder(ctx context.Context, spec order.Spec) (Placed, error) {
 	now := o.now()
 	ord, err := order.New(spec, message.NewID(), now)
 	if err != nil {
-		return order.Order{}, nil, err
+		return Placed{}, err
+	}
+	if spec.IdempotencyKey != "" {
+		if p, found, err := o.existing(ctx, ord); found || err != nil {
+			return p, err
+		}
 	}
 	sg, out, err := order.Start(ord, message.NewID(), now)
 	if err != nil {
-		return order.Order{}, nil, err
+		return Placed{}, err
 	}
 	if err := o.store.CreateOrder(ctx, ord, sg, out); err != nil {
-		return order.Order{}, nil, err
+		if errors.Is(err, postgres.ErrDuplicateKey) {
+			if p, found, err := o.existing(ctx, ord); found || err != nil {
+				return p, err
+			}
+		}
+		return Placed{}, err
 	}
 	o.logger.InfoContext(ctx, "order placed", slog.String("order_id", ord.ID), slog.String("saga_id", sg.ID),
 		slog.Int64("amount_minor", ord.AmountMinor), slog.String("currency", ord.Currency))
+	return Placed{Order: ord, Saga: sg}, nil
+}
+
+// existing looks up the order placed with ord's idempotency key.
+func (o *Orchestrator) existing(ctx context.Context, ord order.Order) (Placed, bool, error) {
+	prev, err := o.store.OrderByKey(ctx, ord.CustomerID, ord.IdempotencyKey)
+	if errors.Is(err, postgres.ErrNotFound) {
+		return Placed{}, false, nil
+	}
+	if err != nil {
+		return Placed{}, false, err
+	}
+	if prev.Fingerprint != ord.Fingerprint {
+		return Placed{}, true, fmt.Errorf("%w: key %q", ErrKeyReused, ord.IdempotencyKey)
+	}
+	sg, err := o.store.SagaOf(ctx, order.Saga.Name, prev.ID)
+	if err != nil {
+		return Placed{}, false, err
+	}
+	return Placed{Order: prev, Saga: sg, Existing: true}, true, nil
+}
+
+// Order returns an order with its saga.
+func (o *Orchestrator) Order(ctx context.Context, id string) (order.Order, *saga.Saga, error) {
+	ord, err := o.store.GetOrder(ctx, id)
+	if err != nil {
+		return order.Order{}, nil, err
+	}
+	sg, err := o.store.SagaOf(ctx, order.Saga.Name, id)
+	if err != nil {
+		return order.Order{}, nil, err
+	}
 	return ord, sg, nil
+}
+
+// Saga returns a saga with its steps and timeline.
+func (o *Orchestrator) Saga(ctx context.Context, id string) (*saga.Saga, error) {
+	return o.store.LoadSaga(ctx, id)
+}
+
+// Sagas returns a page of sagas, newest first.
+func (o *Orchestrator) Sagas(ctx context.Context, f postgres.SagaFilter) ([]postgres.SagaSummary, postgres.SagaCursor, error) {
+	return o.store.ListSagas(ctx, f)
+}
+
+// ErrNotAbortable: Abort was asked for a saga that is already
+// compensating or finished.
+var ErrNotAbortable = errors.New("saga cannot be aborted")
+
+// Abort stops a saga that has not finished going forward and compensates
+// what it did; the step in flight, whose outcome is unknown, is undone
+// too. reason says who and why, and becomes the order's reason.
+func (o *Orchestrator) Abort(ctx context.Context, sagaID, reason string) (*saga.Saga, error) {
+	if reason == "" {
+		return nil, errors.New("abort: a reason is required")
+	}
+	var aborted *saga.Saga
+	err := o.store.UpdateSaga(ctx, sagaID, func(sg *saga.Saga, ord order.Order) ([]message.Record, error) {
+		now := o.now()
+		next, err := sg.Abort(reason, now)
+		if err != nil {
+			return nil, fmt.Errorf("%w: %w", ErrNotAbortable, err)
+		}
+		aborted = sg
+		return o.follow(sg, ord, next, "", now)
+	})
+	if err != nil {
+		return nil, fmt.Errorf("abort saga %s: %w", sagaID, err)
+	}
+	o.logger.WarnContext(ctx, "saga aborted", slog.String("saga_id", sagaID),
+		slog.String("order_id", aborted.Subject), slog.String("reason", reason))
+	return aborted, nil
 }
 
 // HandleReply is the kafka.Handler for saga.replies. A record that is not

@@ -4,11 +4,16 @@
 package order
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"math"
 	"regexp"
+	"strconv"
+	"strings"
 	"time"
+	"unicode"
 
 	"github.com/Nguyenngoctruong274/go-saga-orders/internal/message"
 	"github.com/Nguyenngoctruong274/go-saga-orders/internal/saga"
@@ -56,6 +61,32 @@ type Spec struct {
 	CustomerID string
 	Items      []Item
 	Currency   string
+	// IdempotencyKey, when set, makes placing the order safe to repeat:
+	// a second request from the same customer with the same key returns
+	// the first order instead of placing another. Keys are scoped to the
+	// customer.
+	IdempotencyKey string
+}
+
+// MaxIdempotencyKey bounds the length of an idempotency key.
+const MaxIdempotencyKey = 200
+
+// Fingerprint identifies what a spec asks for, so a repeated idempotency
+// key can be told apart from a key reused for a different order: the
+// customer, the currency and the items, in order, hashed. The key itself
+// is not part of it.
+func (s Spec) Fingerprint() string {
+	h := sha256.New()
+	// Length-prefixed fields: no two different specs share an encoding.
+	field := func(v string) { fmt.Fprintf(h, "%d:%s;", len(v), v) }
+	field(s.CustomerID)
+	field(s.Currency)
+	for _, it := range s.Items {
+		field(it.SKU)
+		field(strconv.Itoa(it.Quantity))
+		field(strconv.FormatInt(it.UnitPriceMinor, 10))
+	}
+	return hex.EncodeToString(h.Sum(nil))
 }
 
 // Order is a placed order.
@@ -66,8 +97,12 @@ type Order struct {
 	AmountMinor int64
 	Currency    string
 	Status      Status
-	CreatedAt   time.Time
-	UpdatedAt   time.Time
+	// IdempotencyKey and Fingerprint are the request's, when it named a
+	// key; both empty otherwise.
+	IdempotencyKey string
+	Fingerprint    string
+	CreatedAt      time.Time
+	UpdatedAt      time.Time
 }
 
 // Limits on an order, so that one request cannot make an absurd one.
@@ -93,6 +128,9 @@ func New(spec Spec, id string, now time.Time) (Order, error) {
 	}
 	if spec.CustomerID == "" {
 		errs = append(errs, errors.New("customer id is required"))
+	}
+	if len(spec.IdempotencyKey) > MaxIdempotencyKey || strings.TrimFunc(spec.IdempotencyKey, unicode.IsPrint) != "" {
+		errs = append(errs, fmt.Errorf("idempotency key must be at most %d printable characters", MaxIdempotencyKey))
 	}
 	if !currencyCode.MatchString(spec.Currency) {
 		errs = append(errs, fmt.Errorf("currency %q is not an ISO 4217 code", spec.Currency))
@@ -132,11 +170,15 @@ func New(spec Spec, id string, now time.Time) (Order, error) {
 	if err := errors.Join(errs...); err != nil {
 		return Order{}, fmt.Errorf("%w: %w", ErrInvalid, err)
 	}
-	return Order{
+	o := Order{
 		ID: id, CustomerID: spec.CustomerID, Items: append([]Item(nil), spec.Items...),
 		AmountMinor: total, Currency: spec.Currency, Status: StatusPending,
 		CreatedAt: now, UpdatedAt: now,
-	}, nil
+	}
+	if spec.IdempotencyKey != "" {
+		o.IdempotencyKey, o.Fingerprint = spec.IdempotencyKey, spec.Fingerprint()
+	}
+	return o, nil
 }
 
 // ConfirmCommand is the action of the saga's last step. It is local to

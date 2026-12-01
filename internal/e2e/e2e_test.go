@@ -120,7 +120,8 @@ func background(t *testing.T, run func(context.Context) error) {
 
 func (s *system) place(t *testing.T, customer string, items ...order.Item) order.Order {
 	t.Helper()
-	o, _, err := s.orch.PlaceOrder(context.Background(), order.Spec{CustomerID: customer, Currency: "VND", Items: items})
+	p, err := s.orch.PlaceOrder(context.Background(), order.Spec{CustomerID: customer, Currency: "VND", Items: items})
+	o := p.Order
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -105,7 +105,8 @@ func answer(t *testing.T, cmd message.Envelope, outcome saga.Outcome, reason str
 
 func (f *fixture) place(t *testing.T) order.Order {
 	t.Helper()
-	o, _, err := f.orch.PlaceOrder(context.Background(), spec)
+	p, err := f.orch.PlaceOrder(context.Background(), spec)
+	o := p.Order
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -134,7 +135,8 @@ func (f *fixture) status(t *testing.T, id string) (order.Status, *saga.Saga) {
 
 func TestHappyPathConfirmsTheOrder(t *testing.T) {
 	f := newFixture(t)
-	ord, sg, err := f.orch.PlaceOrder(context.Background(), spec)
+	p, err := f.orch.PlaceOrder(context.Background(), spec)
+	ord, sg := p.Order, p.Saga
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -155,9 +157,9 @@ func TestHappyPathConfirmsTheOrder(t *testing.T) {
 		t.Fatalf("authorize causation %s correlation %s; want the reply %s and the saga %s",
 			authorize.CausationID, authorize.CorrelationID, r1env.ID, sg.ID)
 	}
-	var p message.AuthorizePayload
-	if err := authorize.DecodePayload(&p); err != nil || p.AmountMinor != 90_000 || p.Currency != "VND" {
-		t.Fatalf("authorize payload = %+v, %v", p, err)
+	var pay message.AuthorizePayload
+	if err := authorize.DecodePayload(&pay); err != nil || pay.AmountMinor != 90_000 || pay.Currency != "VND" {
+		t.Fatalf("authorize payload = %+v, %v", pay, err)
 	}
 	f.handle(t, answer(t, authorize, saga.OutcomeSucceeded, ""))
 
@@ -174,7 +176,8 @@ func TestHappyPathConfirmsTheOrder(t *testing.T) {
 
 func TestDeclinedPaymentReleasesTheStock(t *testing.T) {
 	f := newFixture(t)
-	ord, _, err := f.orch.PlaceOrder(context.Background(), spec)
+	p, err := f.orch.PlaceOrder(context.Background(), spec)
+	ord := p.Order
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -319,7 +322,7 @@ func TestStateLivesInTheDatabase(t *testing.T) {
 
 func TestInvalidOrdersAreRefusedWithoutWriting(t *testing.T) {
 	f := newFixture(t)
-	if _, _, err := f.orch.PlaceOrder(context.Background(), order.Spec{}); !errors.Is(err, order.ErrInvalid) {
+	if _, err := f.orch.PlaceOrder(context.Background(), order.Spec{}); !errors.Is(err, order.ErrInvalid) {
 		t.Fatalf("empty spec: %v", err)
 	}
 	if got := f.sent(t); len(got) != 0 {

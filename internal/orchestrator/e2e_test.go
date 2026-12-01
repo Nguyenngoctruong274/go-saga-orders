@@ -153,14 +153,16 @@ func TestEndToEndOverKafka(t *testing.T) {
 	}, nil)
 	ctx := context.Background()
 
-	good, _, err := w.orch.PlaceOrder(ctx, spec)
+	placed, err := w.orch.PlaceOrder(ctx, spec)
+	good := placed.Order
 	if err != nil {
 		t.Fatal(err)
 	}
 	pricey := spec
 	pricey.CustomerID = declined
 	pricey.Items = []order.Item{{SKU: "WATCH", Quantity: 1, UnitPriceMinor: 5_000_000}}
-	bad, _, err := w.orch.PlaceOrder(ctx, pricey)
+	placed, err = w.orch.PlaceOrder(ctx, pricey)
+	bad := placed.Order
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -203,7 +205,8 @@ func TestCrashAfterCommitBeforeOffset(t *testing.T) {
 				return nil
 			}
 		})
-	o, _, err := w.orch.PlaceOrder(context.Background(), spec)
+	p, err := w.orch.PlaceOrder(context.Background(), spec)
+	o := p.Order
 	if err != nil {
 		t.Fatal(err)
 	}

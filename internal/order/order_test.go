@@ -51,6 +51,8 @@ func TestNewRejects(t *testing.T) {
 		{"duplicate sku", Spec{CustomerID: "c", Currency: "VND", Items: []Item{{"A", 1, 1}, {"A", 1, 1}}}, "o", []string{"appears twice"}},
 		{"too many", Spec{CustomerID: "c", Currency: "VND", Items: make([]Item, MaxItems+1)}, "o", []string{"1 to 100 items"}},
 		{"overflow", big, "o", []string{"64 bits"}},
+		{"key too long", Spec{CustomerID: "c", Currency: "VND", Items: []Item{{"A", 1, 1}}, IdempotencyKey: strings.Repeat("k", MaxIdempotencyKey+1)}, "o", []string{"idempotency key"}},
+		{"key with a newline", Spec{CustomerID: "c", Currency: "VND", Items: []Item{{"A", 1, 1}}, IdempotencyKey: "k\n1"}, "o", []string{"printable"}},
 		{"line overflow", Spec{CustomerID: "c", Currency: "USD", Items: []Item{{"A", 3, math.MaxInt64 / 2}}}, "o", []string{"64 bits"}},
 	}
 	for _, tt := range tests {
@@ -70,6 +72,44 @@ func TestNewRejects(t *testing.T) {
 	ok := Spec{CustomerID: "c", Currency: "USD", Items: []Item{{"A", 1, math.MaxInt64 - 1}, {"B", 1, 1}}}
 	if o, err := New(ok, "o", t0); err != nil || o.AmountMinor != math.MaxInt64 {
 		t.Fatalf("at the limit: %+v, %v", o, err)
+	}
+}
+
+func TestIdempotencyKeyAndFingerprint(t *testing.T) {
+	spec := Spec{CustomerID: "cust-1", Currency: "VND", Items: []Item{{"TEA-1", 2, 45_000}, {"CUP-9", 1, 30_000}}}
+	o, err := New(spec, "o", t0)
+	if err != nil || o.IdempotencyKey != "" || o.Fingerprint != "" {
+		t.Fatalf("without a key: %+v, %v", o, err)
+	}
+	keyed := spec
+	keyed.IdempotencyKey = "checkout-7f3a"
+	o, err = New(keyed, "o", t0)
+	if err != nil || o.IdempotencyKey != "checkout-7f3a" || o.Fingerprint != spec.Fingerprint() {
+		t.Fatalf("with a key: %+v, %v", o, err)
+	}
+	// The key is not part of what was asked for; everything else is.
+	if keyed.Fingerprint() != spec.Fingerprint() || len(spec.Fingerprint()) != 64 {
+		t.Fatalf("fingerprint %q depends on the key", spec.Fingerprint())
+	}
+	variants := map[string]func(*Spec){
+		"customer":    func(s *Spec) { s.CustomerID = "cust-2" },
+		"currency":    func(s *Spec) { s.Currency = "USD" },
+		"quantity":    func(s *Spec) { s.Items[0].Quantity = 3 },
+		"price":       func(s *Spec) { s.Items[1].UnitPriceMinor = 30_001 },
+		"sku":         func(s *Spec) { s.Items[0].SKU = "TEA-2" },
+		"line order":  func(s *Spec) { s.Items[0], s.Items[1] = s.Items[1], s.Items[0] },
+		"fewer lines": func(s *Spec) { s.Items = s.Items[:1] },
+		// Field boundaries are length-prefixed: shifting text from one
+		// field to the next is a different spec.
+		"shifted": func(s *Spec) { s.CustomerID, s.Currency = "cust-1V", "ND" },
+	}
+	for name, change := range variants {
+		v := spec
+		v.Items = append([]Item(nil), spec.Items...)
+		change(&v)
+		if v.Fingerprint() == spec.Fingerprint() {
+			t.Errorf("%s: same fingerprint for a different order", name)
+		}
 	}
 }
 
