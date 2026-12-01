@@ -19,6 +19,7 @@ to every order.
 [Run it](#quick-start) · [Saga lifecycle](#saga-lifecycle) ·
 [Messages and Kafka](#messages-and-kafka) ·
 [Storage and the outbox](#storage-and-the-outbox) ·
+[Orchestration](#orchestration) ·
 [Configuration](#configuration) · [Roadmap](#roadmap)
 
 Built in public over ten days, one tested increment a day
@@ -28,7 +29,9 @@ message contracts with a Kafka client that keeps per-saga order, retries
 in place, dead-letters poison records and commits only what it handled,
 tested against an in-memory Kafka (day 3), and ordersd's storage: orders,
 sagas and an outbox written in one transaction with optimistic locking,
-relayed to Kafka by a single leader in per-saga order (day 4).
+relayed to Kafka by a single leader in per-saga order (day 4), and the
+orchestrator that drives each order's saga from the participants' replies,
+exactly once per reply through an inbox (day 5).
 
 ## Why
 
@@ -90,8 +93,10 @@ effect is a message.
 | `internal/outbox` | The relay loop: publishes the outbox on wake-up or poll, drains backlogs, backs off on failure, prunes old rows |
 | `internal/testdb` | An isolated PostgreSQL schema per test |
 
-Packages still to come, by roadmap day: `internal/orchestrator` (day 5),
-`internal/participant` (day 6), `internal/metrics` (day 9).
+| `internal/orchestrator` | Places orders and applies replies: inbox, row lock, transition and commands in one transaction; the local confirm step; dead-letters what can never apply |
+
+Packages still to come, by roadmap day: `internal/participant` (day 6),
+`internal/metrics` (day 9).
 
 ## Quick start
 
@@ -364,6 +369,64 @@ relay with an hour-long poll interval, so only the wake-up can have sent
 them. Removing the version check, the advisory lock or the per-saga hold
 on failure each makes a test fail.
 
+## Orchestration
+
+`internal/orchestrator` is the only code that moves a saga. It has no
+state of its own: every decision reads the saga from the database and
+writes it back in the same transaction, so any `ordersd` instance can
+handle any reply, and any of them can die at any moment.
+
+**Placing an order** validates it, creates the order and its saga, starts
+the saga and queues `inventory.reserve`, in one transaction; the relay
+publishes the command. Order and saga ids are UUIDv7.
+
+**A reply** arrives on `saga.replies`, read by the consumer group
+`ordersd-orchestrator`, and is handled in one transaction:
+
+1. **Inbox.** `INSERT INTO inbox (message_id) ... ON CONFLICT DO NOTHING`.
+   If the id is already there, the reply was processed before (Kafka
+   delivers at least once): it is dropped without touching the saga.
+2. **Lock.** The saga row is read `FOR UPDATE`. Two replies for one saga,
+   handled by two instances at once, take turns instead of racing; the
+   second one decides on what the first wrote rather than failing at the
+   version check (`TestProcessReplyLocksTheSaga` interleaves them
+   deterministically).
+3. **Decide.** The reply is applied to the saga. A stale reply (an attempt
+   that was retried or timed out) or one for a finished saga changes
+   nothing and is only recorded in the inbox. The **confirm** step is
+   local: when the saga reaches it, the orchestrator applies it on the
+   spot, so the payment reply that completes the saga also confirms the
+   order in the same transaction.
+4. **Write.** The transition, the new timeline entries, the next command
+   (with the reply as its `causation_id`) and, if the saga ended, the
+   order's status.
+
+If anything fails before the commit, nothing is written, the inbox entry
+included, and the consumer hands the reply over again. If the process
+dies after the commit but before Kafka records the offset, the reply comes
+back and the inbox drops it. `TestCrashAfterCommitBeforeOffset` makes
+every reply fail once *after* it was applied: the order still ends
+confirmed, each participant receives each command once, and the timeline
+shows each step sent once.
+
+The fencing of day 2 would also reject most duplicates on its own (they
+quote an attempt that is no longer live), so the inbox is a second line:
+it makes a duplicate cheap (no saga load, no lock) and explicit in the
+data, and the participants of day 6, whose effects are not fenced, rely
+on the same pattern. Inbox entries are kept a week, longer than the
+retention of `saga.replies`, so no reply can come back after its entry
+is gone.
+
+A record that can never apply (not a reply, or a reply for a saga that
+does not exist) is dead-lettered to `saga.replies.dlq`; a database error
+is retried in place, holding back that partition only.
+
+`TestEndToEndOverKafka` runs `ordersd`'s parts as in production (store,
+relay, orchestrator consumer) against PostgreSQL and an in-memory Kafka,
+with stand-in participants that answer by a rule: one order is
+confirmed, the other's payment is declined and its stock released, with
+exactly the commands each path needs.
+
 ## Configuration
 
 All three daemons read the same variables; each deployment sets its own
@@ -387,7 +450,7 @@ invalid variable at once and exits.
 - [x] **Day 2**: Saga domain: steps with action and compensation, state machine with fenced transitions, deadlines; fuzzing
 - [x] **Day 3**: Message contracts: versioned JSON envelopes with saga, correlation and causation ids; topics and headers; Kafka client over franz-go, tested against an in-memory broker
 - [x] **Day 4**: Schema and store: orders, sagas, steps, outbox; saga creation and step transitions in one transaction; outbox relay to Kafka, ordered per saga
-- [ ] **Day 5**: Orchestrator: consume replies, advance or compensate, inbox for idempotent replies, recovery of in-flight sagas after a crash
+- [x] **Day 5**: Orchestrator: consume replies, advance or compensate, inbox for idempotent replies, recovery of in-flight sagas after a crash
 - [ ] **Day 6**: Participants: inventoryd (reserve, release) and paymentd (authorize, void) with inbox deduplication and fault injection; end-to-end happy path and compensation
 - [ ] **Day 7**: Timeouts and retries: step deadlines, backoff for retriable replies, timeout triggers compensation, dead-lettered sagas, operator replay
 - [ ] **Day 8**: API: `POST /v1/orders`, `GET /v1/orders/{id}` with the saga timeline, `GET /v1/sagas`, abort and replay; end-to-end tests over Kafka and PostgreSQL
