@@ -18,13 +18,14 @@ func FuzzSagaInvariants(f *testing.F) {
 	f.Add([]byte{0, 1, 0, 2, 0, 3, 3, 3, 3, 3})
 	f.Add([]byte{1, 1, 1, 1, 1, 1, 2, 2, 5, 9})
 	f.Add([]byte{0, 4, 0, 4, 6, 6, 7, 1, 0})
+	f.Add([]byte{0, 0, 1, 0, 1, 0, 8, 0, 0, 0, 0, 0})
 
 	f.Fuzz(func(t *testing.T, ops []byte) {
 		def := Definition{Name: "fuzz", Steps: []StepDef{
-			{Name: "a", Action: "a", Compensation: "undo-a", Timeout: time.Second, MaxAttempts: 2},
+			{Name: "a", Action: "a", Compensation: "undo-a", Timeout: time.Second, MaxAttempts: 2, Backoff: 500 * time.Millisecond, MaxBackoff: time.Second},
 			{Name: "b", Action: "b", Timeout: 2 * time.Second, MaxAttempts: 3},
 			{Name: "c", Action: "c", Compensation: "undo-c", Timeout: time.Second, MaxAttempts: 1},
-			{Name: "d", Action: "d", Compensation: "undo-d", Timeout: 3 * time.Second, MaxAttempts: 2},
+			{Name: "d", Action: "d", Compensation: "undo-d", Timeout: 3 * time.Second, MaxAttempts: 2, Backoff: time.Second},
 		}}
 		s, err := New(def, "s", "subj", t0)
 		if err != nil {
@@ -44,7 +45,7 @@ func FuzzSagaInvariants(f *testing.F) {
 			var next *Command
 			var err error
 			var bogus bool
-			switch op % 8 {
+			switch op % 9 {
 			case 0, 1, 2: // a reply, usually well-formed
 				outcomes := []Outcome{OutcomeSucceeded, OutcomeFailed, OutcomeRetry, OutcomeSucceeded, OutcomeRetry, "bogus"}
 				r := Reply{SagaID: "s", Outcome: outcomes[int(arg/5)%len(outcomes)]}
@@ -65,6 +66,12 @@ func FuzzSagaInvariants(f *testing.F) {
 				next, err = s.Timeout(now)
 			case 6:
 				next, err = s.Abort("fuzz", now)
+			case 8: // an operator replays the saga, valid only once it failed
+				failedBefore := s.State == StateFailed
+				next, err = s.Replay("fuzz", now)
+				if failedBefore != (err == nil) {
+					t.Fatalf("op %d: replay of a %s saga: %v", i, s.State, err)
+				}
 			default: // a second start is never valid
 				if _, err := s.Start(now); !errors.Is(err, ErrInvalidState) {
 					t.Fatalf("op %d: second start: %v", i, err)
@@ -86,6 +93,17 @@ func FuzzSagaInvariants(f *testing.F) {
 			}
 			if s.Version != version+1 {
 				t.Fatalf("op %d: accepted transition moved the version %d -> %d", i, version, s.Version)
+			}
+			if next != nil {
+				// The deadline leaves the full timeout after the backoff, and
+				// the backoff respects the step's cap.
+				sd := def.Steps[s.Current]
+				if !next.Deadline.Equal(now.Add(next.Delay + sd.Timeout)) {
+					t.Fatalf("op %d: deadline %s with delay %v and timeout %v at %s", i, next.Deadline, next.Delay, sd.Timeout, now)
+				}
+				if next.Delay < 0 || sd.MaxBackoff > 0 && next.Delay > sd.MaxBackoff || sd.Backoff == 0 && next.Delay != 0 {
+					t.Fatalf("op %d: delay %v for step %+v", i, next.Delay, sd)
+				}
 			}
 			inflight = next
 			check(t, s, inflight)

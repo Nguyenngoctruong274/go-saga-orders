@@ -9,6 +9,7 @@ package saga
 import (
 	"errors"
 	"fmt"
+	"math"
 	"time"
 )
 
@@ -31,6 +32,32 @@ type StepDef struct {
 	// separately the compensation) is sent before giving up: lost replies
 	// and retriable refusals count, a definitive failure does not.
 	MaxAttempts int
+	// Backoff is the wait before the first retry of a command (after a
+	// retriable refusal or a timeout); it doubles with every further
+	// retry, up to MaxBackoff. Zero retries at once.
+	Backoff time.Duration
+	// MaxBackoff caps the wait between retries; zero means no cap.
+	MaxBackoff time.Duration
+}
+
+// RetryDelay is how long to wait before sending a command again after
+// tries attempts of it: Backoff, doubled for every attempt after the
+// first, capped at MaxBackoff.
+func (d StepDef) RetryDelay(tries int) time.Duration {
+	if d.Backoff <= 0 || tries < 1 {
+		return 0
+	}
+	delay := d.Backoff
+	for range tries - 1 {
+		if d.MaxBackoff > 0 && delay >= d.MaxBackoff || delay > math.MaxInt64/2 {
+			break
+		}
+		delay *= 2
+	}
+	if d.MaxBackoff > 0 && delay > d.MaxBackoff {
+		delay = d.MaxBackoff
+	}
+	return delay
 }
 
 // Definition is the ordered list of steps a saga runs.
@@ -71,6 +98,11 @@ func (d Definition) Validate() error {
 		}
 		if st.MaxAttempts < 1 {
 			errs = append(errs, fmt.Errorf("%s: max attempts must be at least 1", at))
+		}
+		if st.Backoff < 0 || st.MaxBackoff < 0 {
+			errs = append(errs, fmt.Errorf("%s: backoff must not be negative", at))
+		} else if st.MaxBackoff > 0 && st.MaxBackoff < st.Backoff {
+			errs = append(errs, fmt.Errorf("%s: max backoff is below the backoff", at))
 		}
 	}
 	return errors.Join(errs...)

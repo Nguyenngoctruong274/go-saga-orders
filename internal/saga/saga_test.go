@@ -461,3 +461,148 @@ func TestTimelineTellsTheStory(t *testing.T) {
 		t.Fatalf("updated at %s", s.UpdatedAt)
 	}
 }
+
+// withBackoff is placeOrder with backoff on the reserve step.
+func withBackoff(t *testing.T) (*Saga, Command) {
+	t.Helper()
+	def := Definition{Name: placeOrder.Name, Steps: append([]StepDef(nil), placeOrder.Steps...)}
+	def.Steps[0].Backoff, def.Steps[0].MaxBackoff = time.Second, 3*time.Second
+	def.Steps[0].MaxAttempts = 4
+	s, err := New(def, "saga-1", "order-42", t0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cmd, err := s.Start(t0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return s, cmd
+}
+
+func TestRetriesBackOff(t *testing.T) {
+	s, cmd := withBackoff(t)
+	if cmd.Delay != 0 {
+		t.Fatalf("first attempt delayed by %v", cmd.Delay)
+	}
+	now := t0
+	// A retriable refusal, a timeout, another refusal: 1s, 2s, then the
+	// 3s cap. Each deadline counts the step's 5s timeout from the end of
+	// the delay, so a held-back command is not timed out before it is
+	// even sent.
+	for i, want := range []time.Duration{time.Second, 2 * time.Second, 3 * time.Second} {
+		var next *Command
+		if i == 1 {
+			now = cmd.Deadline
+			var err error
+			if next, err = s.Timeout(now); err != nil {
+				t.Fatal(err)
+			}
+		} else {
+			now = now.Add(100 * time.Millisecond)
+			next = mustApply(t, s, reply(cmd, OutcomeRetry, "busy"), now)
+		}
+		cmd = wantCommand(t, next, "reserve", i+2, KindAction, "inventory.reserve")
+		if cmd.Delay != want || !cmd.Deadline.Equal(now.Add(want+5*time.Second)) {
+			t.Fatalf("retry %d: delay %v deadline %s, want %v and %s", i+1, cmd.Delay, cmd.Deadline, want, now.Add(want+5*time.Second))
+		}
+		if _, err := s.Timeout(now.Add(want + 5*time.Second - time.Millisecond)); !errors.Is(err, ErrNotDue) {
+			t.Fatalf("retry %d timed out during its backoff: %v", i+1, err)
+		}
+	}
+	if e := s.Timeline[len(s.Timeline)-1]; e.Kind != EventStepSent || e.Reason != "after a backoff of 3s" {
+		t.Fatalf("last event %+v", e)
+	}
+	// The fourth attempt was the last: the next refusal gives up.
+	next := mustApply(t, s, reply(cmd, OutcomeRetry, "busy"), now)
+	if next != nil || s.State != StateCompensated {
+		t.Fatalf("after the last attempt: %v, saga %s", next, s.State)
+	}
+}
+
+func TestCompensationRetriesBackOffAndStartFresh(t *testing.T) {
+	s, cmd := withBackoff(t)
+	cmd = *mustApply(t, s, reply(cmd, OutcomeRetry, "busy"), t0) // reserve tries = 2
+	cmd = *mustApply(t, s, reply(cmd, OutcomeSucceeded, ""), t0)
+	cmd = *mustApply(t, s, reply(cmd, OutcomeFailed, "declined"), t0)
+	// The release is a first attempt of its own kind: no backoff, even
+	// though the reserve was retried before.
+	cmd = wantCommand(t, &cmd, "reserve", 3, KindCompensate, "inventory.release")
+	if cmd.Delay != 0 {
+		t.Fatalf("first compensation delayed by %v", cmd.Delay)
+	}
+	next := mustApply(t, s, reply(cmd, OutcomeRetry, "locked"), t0)
+	if next.Delay != time.Second {
+		t.Fatalf("compensation retry delay %v, want 1s", next.Delay)
+	}
+}
+
+// failed returns a saga whose release was refused after a declined payment.
+func failed(t *testing.T) *Saga {
+	t.Helper()
+	s, cmd := started(t)
+	cmd = *mustApply(t, s, reply(cmd, OutcomeSucceeded, ""), t0)
+	cmd = *mustApply(t, s, reply(cmd, OutcomeFailed, "declined"), t0)
+	if next := mustApply(t, s, reply(cmd, OutcomeFailed, "inventory db read-only"), t0); next != nil {
+		t.Fatal("failed saga returned a command")
+	}
+	wantState(t, s, StateFailed, -1)
+	return s
+}
+
+func TestReplayResumesCompensation(t *testing.T) {
+	s := failed(t)
+	version := s.Version
+	now := t0.Add(time.Hour)
+	next, err := s.Replay("ops: inventory db fixed", now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cmd := wantCommand(t, next, "reserve", 3, KindCompensate, "inventory.release")
+	if cmd.Delay != 0 || !cmd.Deadline.Equal(now.Add(5*time.Second)) || s.Steps[0].Tries != 1 {
+		t.Fatalf("replayed command %+v, tries %d", cmd, s.Steps[0].Tries)
+	}
+	if s.Version != version+1 || s.State != StateCompensating || s.Reason != "replayed after: compensation of reserve failed: inventory db read-only" {
+		t.Fatalf("saga after replay: version %d state %s reason %q", s.Version, s.State, s.Reason)
+	}
+	if e := s.Timeline[len(s.Timeline)-2]; e.Kind != EventReplayed || e.Step != "reserve" || e.Reason != "ops: inventory db fixed" {
+		t.Fatalf("replay event %+v", e)
+	}
+	// The release has its full attempts again, and its success ends the
+	// saga compensated: the order is rejected, as it should have been.
+	if next := mustApply(t, s, reply(cmd, OutcomeSucceeded, ""), now); next != nil {
+		t.Fatalf("command after the last compensation: %+v", *next)
+	}
+	wantState(t, s, StateCompensated, -1)
+	wantStep(t, s, 0, StepCompensated)
+}
+
+func TestReplayCanFailAgain(t *testing.T) {
+	s := failed(t)
+	next, err := s.Replay("try again", t0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for range placeOrder.Steps[0].MaxAttempts - 1 {
+		next = mustApply(t, s, reply(*next, OutcomeRetry, "still broken"), t0)
+	}
+	if next := mustApply(t, s, reply(*next, OutcomeRetry, "still broken"), t0); next != nil {
+		t.Fatal("exhausted compensation returned a command")
+	}
+	wantState(t, s, StateFailed, -1)
+	if _, err := s.Replay("and again", t0); err != nil {
+		t.Fatalf("a saga that failed again cannot be replayed again: %v", err)
+	}
+}
+
+func TestReplayOnlyAppliesToFailedSagas(t *testing.T) {
+	s, cmd := started(t)
+	if _, err := s.Replay("x", t0); !errors.Is(err, ErrInvalidState) {
+		t.Fatalf("replay of a running saga: %v", err)
+	}
+	mustApply(t, s, reply(cmd, OutcomeFailed, "out of stock"), t0)
+	wantState(t, s, StateCompensated, -1)
+	version := s.Version
+	if _, err := s.Replay("x", t0); !errors.Is(err, ErrInvalidState) || s.Version != version {
+		t.Fatalf("replay of a compensated saga: %v, version %d -> %d", err, version, s.Version)
+	}
+}

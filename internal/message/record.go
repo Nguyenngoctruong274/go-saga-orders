@@ -3,6 +3,7 @@ package message
 import (
 	"fmt"
 	"strconv"
+	"time"
 )
 
 // Record is an encoded envelope ready for, or read from, the broker. It is
@@ -12,6 +13,11 @@ type Record struct {
 	Key     []byte
 	Value   []byte
 	Headers []Header
+
+	// Delay holds a record back before it may be published: the backoff
+	// of a retried command. It is the outbox's business and never reaches
+	// the broker.
+	Delay time.Duration
 
 	// Set on records read from the broker, for logs and dead letters.
 	Partition int32

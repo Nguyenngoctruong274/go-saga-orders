@@ -24,7 +24,8 @@ const (
 	// has been undone. The business outcome is "rejected".
 	StateCompensated State = "compensated"
 	// StateFailed: a compensation was refused or kept timing out. Nothing
-	// more happens without an operator; the saga is dead-lettered.
+	// more happens without an operator; the saga is dead-lettered until
+	// one replays it (Replay), the only way out of a terminal state.
 	StateFailed State = "failed"
 )
 
@@ -89,7 +90,13 @@ type Command struct {
 	Attempt int
 	Kind    CommandKind
 	// Name is the participant-facing command name from the definition.
-	Name     string
+	Name string
+	// Delay is how long to hold the command before sending it: zero for a
+	// first attempt, the step's backoff for a retry. The messaging layer
+	// keeps the record back that long (the outbox's available_at).
+	Delay time.Duration
+	// Deadline is when the attempt is considered lost: the delay plus the
+	// step's timeout from the transition that decided it.
 	Deadline time.Time
 }
 
@@ -138,6 +145,7 @@ const (
 	EventCompensated          EventKind = "compensated"
 	EventFailed               EventKind = "failed"
 	EventAborted              EventKind = "aborted"
+	EventReplayed             EventKind = "replayed"
 )
 
 // Event is one entry of the timeline a saga keeps of what happened to it.
@@ -223,7 +231,7 @@ func (s *Saga) Start(now time.Time) (Command, error) {
 	}
 	s.State = StateRunning
 	s.record(now, EventStarted, "", 0, "")
-	cmd := s.send(0, KindAction, now)
+	cmd := s.send(0, KindAction, now, 0)
 	s.touch(now)
 	return cmd, nil
 }
@@ -264,7 +272,7 @@ func (s *Saga) Apply(r Reply, now time.Time) (*Command, error) {
 		default: // retry
 			if cur.Tries < s.def(s.Current).MaxAttempts {
 				s.record(now, EventStepRetried, cur.Name, cur.Attempt, r.Reason)
-				cmd := s.send(s.Current, KindAction, now)
+				cmd := s.resend(s.Current, KindAction, now)
 				return &cmd, nil
 			}
 			reason := fmt.Sprintf("retries exhausted after %d attempts: %s", cur.Tries, r.Reason)
@@ -288,7 +296,7 @@ func (s *Saga) Apply(r Reply, now time.Time) (*Command, error) {
 	default: // retry
 		if cur.Tries < s.def(s.Current).MaxAttempts {
 			s.record(now, EventCompensationRetried, cur.Name, cur.Attempt, r.Reason)
-			cmd := s.send(s.Current, KindCompensate, now)
+			cmd := s.resend(s.Current, KindCompensate, now)
 			return &cmd, nil
 		}
 		reason := fmt.Sprintf("retries exhausted after %d attempts: %s", cur.Tries, r.Reason)
@@ -321,7 +329,7 @@ func (s *Saga) Timeout(now time.Time) (*Command, error) {
 	if s.State == StateRunning {
 		if cur.Tries < limit {
 			s.record(now, EventStepTimedOut, cur.Name, cur.Attempt, "")
-			cmd := s.send(s.Current, KindAction, now)
+			cmd := s.resend(s.Current, KindAction, now)
 			return &cmd, nil
 		}
 		reason := fmt.Sprintf("no reply after %d attempts", cur.Tries)
@@ -332,7 +340,7 @@ func (s *Saga) Timeout(now time.Time) (*Command, error) {
 
 	if cur.Tries < limit {
 		s.record(now, EventCompensationTimedOut, cur.Name, cur.Attempt, "")
-		cmd := s.send(s.Current, KindCompensate, now)
+		cmd := s.resend(s.Current, KindCompensate, now)
 		return &cmd, nil
 	}
 	reason := fmt.Sprintf("no reply after %d attempts", cur.Tries)
@@ -368,26 +376,64 @@ func (s *Saga) Abort(reason string, now time.Time) (*Command, error) {
 	return s.compensate(now, "aborted: "+reason), nil
 }
 
+// Replay is the operator's way out of StateFailed: once whatever refused
+// the compensation is fixed, the failed compensation is sent again with
+// fresh attempts and the saga resumes compensating from there. The note
+// says who replayed it and why; it goes on the timeline. Any other state
+// is left alone with an error.
+func (s *Saga) Replay(note string, now time.Time) (*Command, error) {
+	if s.State != StateFailed {
+		return nil, fmt.Errorf("%w: only a failed saga can be replayed, saga is %s", ErrInvalidState, s.State)
+	}
+	at := -1
+	for i, st := range s.Steps {
+		if st.Status == StepCompensationFailed {
+			at = i
+		}
+	}
+	if at < 0 {
+		return nil, fmt.Errorf("%w: failed saga has no failed compensation", ErrInvalidState)
+	}
+	defer s.touch(now)
+	s.record(now, EventReplayed, s.Steps[at].Name, s.Steps[at].Attempt, note)
+	s.State = StateCompensating
+	s.Reason = "replayed after: " + s.Reason
+	s.Steps[at].Tries = 0
+	cmd := s.send(at, KindCompensate, now, 0)
+	return &cmd, nil
+}
+
 func (s *Saga) def(i int) StepDef { return s.Definition.Steps[i] }
 
-// send puts step i in flight with a fresh attempt and returns the command.
-func (s *Saga) send(i int, kind CommandKind, now time.Time) Command {
+// send puts step i in flight with a fresh attempt and returns the
+// command, to be sent after delay. The reply is awaited for the step's
+// timeout from the moment the command goes out.
+func (s *Saga) send(i int, kind CommandKind, now time.Time, delay time.Duration) Command {
 	def := s.def(i)
 	st := &s.Steps[i]
 	s.Current = i
 	st.Attempt++
 	st.Tries++
-	st.Deadline = now.Add(def.Timeout)
+	st.Deadline = now.Add(delay + def.Timeout)
 	name, status, ev := def.Action, StepRunning, EventStepSent
 	if kind == KindCompensate {
 		name, status, ev = def.Compensation, StepCompensating, EventCompensationSent
 	}
 	st.Status = status
-	s.record(now, ev, st.Name, st.Attempt, "")
+	var note string
+	if delay > 0 {
+		note = "after a backoff of " + delay.String()
+	}
+	s.record(now, ev, st.Name, st.Attempt, note)
 	return Command{
 		SagaID: s.ID, Subject: s.Subject, Step: st.Name, Attempt: st.Attempt,
-		Kind: kind, Name: name, Deadline: st.Deadline,
+		Kind: kind, Name: name, Delay: delay, Deadline: st.Deadline,
 	}
+}
+
+// resend sends step i again after the backoff its tries so far call for.
+func (s *Saga) resend(i int, kind CommandKind, now time.Time) Command {
+	return s.send(i, kind, now, s.def(i).RetryDelay(s.Steps[i].Tries))
 }
 
 // finish takes the current step out of flight with its final status.
@@ -402,7 +448,7 @@ func (s *Saga) finish(st *Step, status StepStatus, reason string) {
 func (s *Saga) advance(now time.Time) *Command {
 	for i, st := range s.Steps {
 		if st.Status == StepPending {
-			cmd := s.send(i, KindAction, now)
+			cmd := s.send(i, KindAction, now, 0)
 			return &cmd
 		}
 	}
@@ -428,7 +474,7 @@ func (s *Saga) continueCompensation(now time.Time) *Command {
 			continue
 		}
 		s.Steps[i].Tries = 0 // the compensation gets its own attempts
-		cmd := s.send(i, KindCompensate, now)
+		cmd := s.send(i, KindCompensate, now, 0)
 		return &cmd
 	}
 	s.State = StateCompensated

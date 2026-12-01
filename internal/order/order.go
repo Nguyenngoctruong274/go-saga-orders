@@ -148,8 +148,10 @@ const ConfirmCommand = "order.confirm"
 var Saga = saga.Definition{
 	Name: "place_order",
 	Steps: []saga.StepDef{
-		{Name: "reserve", Action: message.InventoryReserve, Compensation: message.InventoryRelease, Timeout: 10 * time.Second, MaxAttempts: 3},
-		{Name: "pay", Action: message.PaymentAuthorize, Compensation: message.PaymentVoid, Timeout: 10 * time.Second, MaxAttempts: 3},
+		{Name: "reserve", Action: message.InventoryReserve, Compensation: message.InventoryRelease, Timeout: 10 * time.Second, MaxAttempts: 3,
+			Backoff: 500 * time.Millisecond, MaxBackoff: 5 * time.Second},
+		{Name: "pay", Action: message.PaymentAuthorize, Compensation: message.PaymentVoid, Timeout: 10 * time.Second, MaxAttempts: 3,
+			Backoff: 500 * time.Millisecond, MaxBackoff: 5 * time.Second},
 		{Name: "confirm", Action: ConfirmCommand, Timeout: 10 * time.Second, MaxAttempts: 3},
 	},
 }
@@ -196,6 +198,7 @@ func Records(cmd saga.Command, o Order, causationID string, now time.Time) ([]me
 	if err != nil {
 		return nil, err
 	}
+	rec.Delay = cmd.Delay
 	return []message.Record{rec}, nil
 }
 
