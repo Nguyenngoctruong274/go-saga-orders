@@ -19,7 +19,7 @@ to every order.
 [Run it](#quick-start) · [Saga lifecycle](#saga-lifecycle) ·
 [Messages and Kafka](#messages-and-kafka) ·
 [Storage and the outbox](#storage-and-the-outbox) ·
-[Orchestration](#orchestration) ·
+[Orchestration](#orchestration) · [Participants](#participants) ·
 [Configuration](#configuration) · [Roadmap](#roadmap)
 
 Built in public over ten days, one tested increment a day
@@ -31,7 +31,10 @@ tested against an in-memory Kafka (day 3), and ordersd's storage: orders,
 sagas and an outbox written in one transaction with optimistic locking,
 relayed to Kafka by a single leader in per-saga order (day 4), and the
 orchestrator that drives each order's saga from the participants' replies,
-exactly once per reply through an inbox (day 5).
+exactly once per reply through an inbox (day 5), and the two participants,
+inventoryd and paymentd, which turn each command into exactly one effect
+and one reply however often Kafka delivers it, proven end to end under
+injected faults (day 6).
 
 ## Why
 
@@ -95,8 +98,12 @@ effect is a message.
 
 | `internal/orchestrator` | Places orders and applies replies: inbox, row lock, transition and commands in one transaction; the local confirm step; dead-letters what can never apply |
 
-Packages still to come, by roadmap day: `internal/participant` (day 6),
-`internal/metrics` (day 9).
+| `internal/participant` | The participants' runtime: inbox, effect and stored reply in one transaction, the reply published after commit and resent on redelivery; fault injection; the daemon wiring |
+| `internal/inventory` | inventoryd's domain: stock, reservations held and released per order, tombstones for releases that come first |
+| `internal/payment` | paymentd's domain: authorizations per order, declines over a limit, voids and their tombstones |
+| `internal/e2e` | End-to-end tests of the three services over an in-memory Kafka, with and without injected faults |
+
+Still to come: `internal/metrics` (day 9).
 
 ## Quick start
 
@@ -427,6 +434,70 @@ with stand-in participants that answer by a rule: one order is
 confirmed, the other's payment is declined and its stock released, with
 exactly the commands each path needs.
 
+## Participants
+
+`inventoryd` and `paymentd` each own a database and consume their own
+command topic (consumer groups `inventoryd` and `paymentd`). They share
+one runtime, `internal/participant`, which makes the guarantee every
+participant needs: **one effect and one reply per command**, however many
+times Kafka delivers it.
+
+For each command, in one transaction on the participant's database:
+
+1. the message id goes into the inbox (`ON CONFLICT DO NOTHING`);
+2. the domain handler makes its change (holds stock, records an
+   authorization) or refuses (out of stock, declined);
+3. the reply it decided is stored on the inbox row.
+
+The reply is published **after** the commit. If the process dies before
+the commit, nothing happened and the redelivered command is handled anew.
+If it dies after the commit, the reply was never sent: the command comes
+back, the inbox finds it, and the **stored** reply, the same message with
+the same id, is published again instead of running the handler a second
+time. The orchestrator's inbox then drops whichever copy arrives second.
+
+The domains add what the runtime cannot know:
+
+| | inventoryd | paymentd |
+|---|---|---|
+| Action | `reserve`: hold every line of the order, or none; rows locked in SKU order so two orders cannot deadlock | `authorize`: hold the amount unless it is over `SAGA_PAYMENT_LIMIT_MINOR` |
+| Same order again (a retried attempt) | succeeds without holding more | succeeds if the amount is the same, fails otherwise |
+| Compensation | `release`: give back what the order holds | `void`: release the authorization |
+| Compensating nothing | succeeds, and leaves a tombstone | succeeds, and leaves a tombstone |
+| Action after its compensation | refused (the tombstone), or stock would be held forever | refused, or money would be held forever |
+| Invariant in the schema | `reserved <= on_hand`, never negative | one row per order; a voided row keeps its amount |
+
+The last two rows are the classic saga anomaly: the orchestrator timed a
+reserve out, compensated it, and then the reserve arrived. Commands of one
+order are serialised by a transaction-scoped advisory lock, so a release
+cannot commit its tombstone between a reserve's check and its writes.
+
+**Fault injection.** `SAGA_FAULT_FAIL_RATE` makes a command fail on
+receipt, as if the process died before doing anything;
+`SAGA_FAULT_DROP_REPLY_RATE` loses the reply after the effect committed,
+as if it died between the two. Both are real failures for the rest of the
+system: the consumer retries, the inbox and the stored reply do their
+work.
+
+**End to end** (`internal/e2e`): the three services wired as their
+`main` functions wire them, each on its own PostgreSQL schema, over an
+in-memory Kafka.
+
+- An order is confirmed: stock held, amount authorized.
+- A payment over the limit is declined: the order is rejected and the
+  stock released.
+- An order short of stock is rejected without paymentd ever hearing of
+  it.
+- **Under faults:** 24 orders for 16 units, with both participants
+  failing a third of their commands on receipt and losing a third of
+  their replies. Every order settles, exactly 16 are confirmed, inventoryd
+  holds exactly 16 units, paymentd holds exactly the confirmed amounts,
+  and no rejected order has money or stock held.
+
+The real binaries were run the same way against a local broker and
+PostgreSQL, inventoryd with both fault rates at 0.3: one order confirmed,
+one declined with its reservation released.
+
 ## Configuration
 
 All three daemons read the same variables; each deployment sets its own
@@ -440,6 +511,10 @@ invalid variable at once and exits.
 | `SAGA_DB_MAX_CONNS` | `20` | Maximum open database connections |
 | `SAGA_KAFKA_BROKERS` | required | Comma-separated bootstrap brokers, `host:port` |
 | `SAGA_KAFKA_REPLICATION` | `1` | Replication factor of the topics `ordersd` creates (1 to 7; 3 in production) |
+| `SAGA_INVENTORY_STOCK` | *(empty)* | inventoryd: stock levels set at start, `SKU=units,SKU=units` (`make run-inventory` sets a demo stock) |
+| `SAGA_PAYMENT_LIMIT_MINOR` | `10000000` | paymentd: authorizations above this amount, in minor units, are declined |
+| `SAGA_FAULT_FAIL_RATE` | `0` | inventoryd, paymentd: chance (0 to below 1) that a command fails on receipt, for chaos runs |
+| `SAGA_FAULT_DROP_REPLY_RATE` | `0` | inventoryd, paymentd: chance that a reply is lost after its effect committed |
 | `SAGA_LOG_LEVEL` | `info` | `debug`, `info`, `warn` or `error` |
 | `SAGA_SHUTDOWN_TIMEOUT` | `15s` | Time for in-flight requests to finish after the listener closes |
 | `SAGA_SHUTDOWN_DRAIN` | `0s` | Time to keep serving with `/readyz` failing before the listener closes |
@@ -451,7 +526,7 @@ invalid variable at once and exits.
 - [x] **Day 3**: Message contracts: versioned JSON envelopes with saga, correlation and causation ids; topics and headers; Kafka client over franz-go, tested against an in-memory broker
 - [x] **Day 4**: Schema and store: orders, sagas, steps, outbox; saga creation and step transitions in one transaction; outbox relay to Kafka, ordered per saga
 - [x] **Day 5**: Orchestrator: consume replies, advance or compensate, inbox for idempotent replies, recovery of in-flight sagas after a crash
-- [ ] **Day 6**: Participants: inventoryd (reserve, release) and paymentd (authorize, void) with inbox deduplication and fault injection; end-to-end happy path and compensation
+- [x] **Day 6**: Participants: inventoryd (reserve, release) and paymentd (authorize, void) with inbox deduplication and fault injection; end-to-end happy path and compensation
 - [ ] **Day 7**: Timeouts and retries: step deadlines, backoff for retriable replies, timeout triggers compensation, dead-lettered sagas, operator replay
 - [ ] **Day 8**: API: `POST /v1/orders`, `GET /v1/orders/{id}` with the saga timeline, `GET /v1/sagas`, abort and replay; end-to-end tests over Kafka and PostgreSQL
 - [ ] **Day 9**: Choreography mode with the same participants; orchestration vs choreography compared; metrics and alerts
