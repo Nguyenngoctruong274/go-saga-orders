@@ -17,7 +17,7 @@ run-orders: ## Run ordersd locally on :8080 (needs `make up`)
 
 .PHONY: run-inventory
 run-inventory: ## Run inventoryd locally on :8081 (needs `make up`)
-	SAGA_DATABASE_URL=$(PG)/inventory?sslmode=disable go run ./cmd/inventoryd
+	SAGA_DATABASE_URL=$(PG)/inventory?sslmode=disable SAGA_INVENTORY_STOCK=TEA-1=100,CUP-9=50 go run ./cmd/inventoryd
 
 .PHONY: run-payment
 run-payment: ## Run paymentd locally on :8082 (needs `make up`)

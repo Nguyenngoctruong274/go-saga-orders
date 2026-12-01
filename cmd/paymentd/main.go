@@ -4,13 +4,15 @@ package main
 import (
 	"context"
 	"fmt"
+	"log/slog"
 	"os"
 	"os/signal"
 	"syscall"
 
 	"github.com/Nguyenngoctruong274/go-saga-orders/internal/config"
-	"github.com/Nguyenngoctruong274/go-saga-orders/internal/httpapi"
-	"github.com/Nguyenngoctruong274/go-saga-orders/internal/kafka"
+	"github.com/Nguyenngoctruong274/go-saga-orders/internal/message"
+	"github.com/Nguyenngoctruong274/go-saga-orders/internal/participant"
+	"github.com/Nguyenngoctruong274/go-saga-orders/internal/payment"
 	"github.com/Nguyenngoctruong274/go-saga-orders/internal/service"
 )
 
@@ -31,17 +33,10 @@ func run() error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	kc, err := kafka.NewClient(kafka.Options{Brokers: cfg.KafkaBrokers, ClientID: string(cfg.Service), Logger: logger})
-	if err != nil {
-		return err
-	}
-	defer kc.Close()
-
-	srv := service.New(logger, service.Options{
-		Addr:            cfg.HTTPAddr,
-		ShutdownDrain:   cfg.ShutdownDrain,
-		ShutdownTimeout: cfg.ShutdownTimeout,
-		Check:           kc.Ping,
+	logger.Info("payment limit", slog.Int64("limit_minor", cfg.PaymentLimitMinor))
+	return participant.Run(ctx, cfg, logger, participant.Daemon{
+		Topic:    message.TopicPaymentCommands,
+		Migrate:  payment.Migrate,
+		Handlers: payment.Handlers(cfg.PaymentLimitMinor),
 	})
-	return srv.Run(ctx, httpapi.NewHandler(logger, httpapi.Options{Ready: srv.Ready}))
 }

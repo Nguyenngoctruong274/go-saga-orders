@@ -55,6 +55,17 @@ type Config struct {
 	// closing the listener. 0 locally; a few seconds behind a load balancer.
 	ShutdownDrain time.Duration
 	LogLevel      slog.Level
+
+	// InitialStock (inventoryd) sets stock levels at start: SKU to units.
+	// Empty leaves the stock table as it is.
+	InitialStock map[string]int
+	// PaymentLimitMinor (paymentd) declines authorizations above it, in
+	// minor units.
+	PaymentLimitMinor int64
+	// FaultFailRate and FaultDropReplyRate (inventoryd, paymentd) inject
+	// failures for chaos runs: the chance, 0 to 1, that a command fails on
+	// receipt, or that its reply is lost after the effect committed.
+	FaultFailRate, FaultDropReplyRate float64
 }
 
 // Load reads the configuration of svc from environment variables, applying
@@ -70,13 +81,14 @@ func load(svc Service, getenv func(string) string) (Config, error) {
 		return Config{}, fmt.Errorf("unknown service %q", svc)
 	}
 	cfg := Config{
-		Service:          svc,
-		HTTPAddr:         valueOr(getenv("SAGA_HTTP_ADDR"), addr),
-		DatabaseURL:      getenv("SAGA_DATABASE_URL"),
-		DBMaxConns:       20,
-		KafkaReplication: 1,
-		ShutdownTimeout:  15 * time.Second,
-		LogLevel:         slog.LevelInfo,
+		Service:           svc,
+		HTTPAddr:          valueOr(getenv("SAGA_HTTP_ADDR"), addr),
+		DatabaseURL:       getenv("SAGA_DATABASE_URL"),
+		DBMaxConns:        20,
+		KafkaReplication:  1,
+		PaymentLimitMinor: 10_000_000,
+		ShutdownTimeout:   15 * time.Second,
+		LogLevel:          slog.LevelInfo,
 	}
 
 	var errs []error
@@ -128,6 +140,37 @@ func load(svc Service, getenv func(string) string) (Config, error) {
 		} else {
 			cfg.ShutdownDrain = d
 		}
+	}
+
+	if raw := getenv("SAGA_INVENTORY_STOCK"); raw != "" {
+		stock, err := parseStock(raw)
+		if err != nil {
+			errs = append(errs, err)
+		}
+		cfg.InitialStock = stock
+	}
+	if raw := getenv("SAGA_PAYMENT_LIMIT_MINOR"); raw != "" {
+		n, err := strconv.ParseInt(raw, 10, 64)
+		if err != nil || n < 1 {
+			errs = append(errs, errors.New("SAGA_PAYMENT_LIMIT_MINOR: must be a positive integer (minor units)"))
+		} else {
+			cfg.PaymentLimitMinor = n
+		}
+	}
+	for _, f := range []struct {
+		name string
+		dst  *float64
+	}{{"SAGA_FAULT_FAIL_RATE", &cfg.FaultFailRate}, {"SAGA_FAULT_DROP_REPLY_RATE", &cfg.FaultDropReplyRate}} {
+		raw := getenv(f.name)
+		if raw == "" {
+			continue
+		}
+		v, err := strconv.ParseFloat(raw, 64)
+		if err != nil || v < 0 || v >= 1 {
+			errs = append(errs, fmt.Errorf("%s: must be a probability from 0 to below 1", f.name))
+			continue
+		}
+		*f.dst = v
 	}
 
 	if raw := getenv("SAGA_LOG_LEVEL"); raw != "" {
@@ -191,4 +234,23 @@ func valueOr(v, fallback string) string {
 		return fallback
 	}
 	return v
+}
+
+// parseStock reads "SKU=units,SKU=units".
+func parseStock(raw string) (map[string]int, error) {
+	out := map[string]int{}
+	for _, item := range strings.Split(raw, ",") {
+		item = strings.TrimSpace(item)
+		if item == "" {
+			continue
+		}
+		sku, units, ok := strings.Cut(item, "=")
+		n, err := strconv.Atoi(strings.TrimSpace(units))
+		sku = strings.TrimSpace(sku)
+		if !ok || sku == "" || err != nil || n < 0 {
+			return nil, fmt.Errorf("SAGA_INVENTORY_STOCK: %q is not SKU=units", item)
+		}
+		out[sku] = n
+	}
+	return out, nil
 }

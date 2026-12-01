@@ -3,14 +3,17 @@ package main
 
 import (
 	"context"
+	"database/sql"
 	"fmt"
+	"log/slog"
 	"os"
 	"os/signal"
 	"syscall"
 
 	"github.com/Nguyenngoctruong274/go-saga-orders/internal/config"
-	"github.com/Nguyenngoctruong274/go-saga-orders/internal/httpapi"
-	"github.com/Nguyenngoctruong274/go-saga-orders/internal/kafka"
+	"github.com/Nguyenngoctruong274/go-saga-orders/internal/inventory"
+	"github.com/Nguyenngoctruong274/go-saga-orders/internal/message"
+	"github.com/Nguyenngoctruong274/go-saga-orders/internal/participant"
 	"github.com/Nguyenngoctruong274/go-saga-orders/internal/service"
 )
 
@@ -31,17 +34,16 @@ func run() error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	kc, err := kafka.NewClient(kafka.Options{Brokers: cfg.KafkaBrokers, ClientID: string(cfg.Service), Logger: logger})
-	if err != nil {
-		return err
-	}
-	defer kc.Close()
-
-	srv := service.New(logger, service.Options{
-		Addr:            cfg.HTTPAddr,
-		ShutdownDrain:   cfg.ShutdownDrain,
-		ShutdownTimeout: cfg.ShutdownTimeout,
-		Check:           kc.Ping,
+	return participant.Run(ctx, cfg, logger, participant.Daemon{
+		Topic:    message.TopicInventoryCommands,
+		Migrate:  inventory.Migrate,
+		Handlers: inventory.Handlers(),
+		Setup: func(ctx context.Context, db *sql.DB) error {
+			if len(cfg.InitialStock) == 0 {
+				return nil
+			}
+			logger.Info("setting stock levels", slog.Int("skus", len(cfg.InitialStock)))
+			return inventory.Restock(ctx, db, cfg.InitialStock)
+		},
 	})
-	return srv.Run(ctx, httpapi.NewHandler(logger, httpapi.Options{Ready: srv.Ready}))
 }

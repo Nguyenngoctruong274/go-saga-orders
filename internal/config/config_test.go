@@ -32,14 +32,15 @@ func TestLoadDefaults(t *testing.T) {
 				t.Fatal(err)
 			}
 			want := Config{
-				Service:          tc.svc,
-				HTTPAddr:         tc.addr,
-				DatabaseURL:      "postgres://saga:saga@localhost:5432/orders",
-				DBMaxConns:       20,
-				KafkaBrokers:     []string{"localhost:19092"},
-				KafkaReplication: 1,
-				ShutdownTimeout:  15 * time.Second,
-				LogLevel:         slog.LevelInfo,
+				Service:           tc.svc,
+				HTTPAddr:          tc.addr,
+				DatabaseURL:       "postgres://saga:saga@localhost:5432/orders",
+				DBMaxConns:        20,
+				KafkaBrokers:      []string{"localhost:19092"},
+				KafkaReplication:  1,
+				PaymentLimitMinor: 10_000_000,
+				ShutdownTimeout:   15 * time.Second,
+				LogLevel:          slog.LevelInfo,
 			}
 			if !reflect.DeepEqual(cfg, want) {
 				t.Fatalf("got %+v, want %+v", cfg, want)
@@ -50,28 +51,35 @@ func TestLoadDefaults(t *testing.T) {
 
 func TestLoadOverrides(t *testing.T) {
 	cfg, err := load(Payment, envFrom(map[string]string{
-		"SAGA_HTTP_ADDR":         "127.0.0.1:9090",
-		"SAGA_DATABASE_URL":      "postgresql://u:p@db.internal:5433/payment?sslmode=require",
-		"SAGA_DB_MAX_CONNS":      "50",
-		"SAGA_KAFKA_BROKERS":     " redpanda-0:9092, redpanda-1:9092 ,,[::1]:9092",
-		"SAGA_KAFKA_REPLICATION": "3",
-		"SAGA_SHUTDOWN_TIMEOUT":  "30s",
-		"SAGA_SHUTDOWN_DRAIN":    "5s",
-		"SAGA_LOG_LEVEL":         "DEBUG",
+		"SAGA_HTTP_ADDR":             "127.0.0.1:9090",
+		"SAGA_DATABASE_URL":          "postgresql://u:p@db.internal:5433/payment?sslmode=require",
+		"SAGA_DB_MAX_CONNS":          "50",
+		"SAGA_KAFKA_BROKERS":         " redpanda-0:9092, redpanda-1:9092 ,,[::1]:9092",
+		"SAGA_KAFKA_REPLICATION":     "3",
+		"SAGA_INVENTORY_STOCK":       " TEA-1=100, CUP-9 = 5 ,",
+		"SAGA_PAYMENT_LIMIT_MINOR":   "5000000",
+		"SAGA_FAULT_FAIL_RATE":       "0.25",
+		"SAGA_FAULT_DROP_REPLY_RATE": "0",
+		"SAGA_SHUTDOWN_TIMEOUT":      "30s",
+		"SAGA_SHUTDOWN_DRAIN":        "5s",
+		"SAGA_LOG_LEVEL":             "DEBUG",
 	}))
 	if err != nil {
 		t.Fatal(err)
 	}
 	want := Config{
-		Service:          Payment,
-		HTTPAddr:         "127.0.0.1:9090",
-		DatabaseURL:      "postgresql://u:p@db.internal:5433/payment?sslmode=require",
-		DBMaxConns:       50,
-		KafkaBrokers:     []string{"redpanda-0:9092", "redpanda-1:9092", "[::1]:9092"},
-		KafkaReplication: 3,
-		ShutdownTimeout:  30 * time.Second,
-		ShutdownDrain:    5 * time.Second,
-		LogLevel:         slog.LevelDebug,
+		Service:           Payment,
+		HTTPAddr:          "127.0.0.1:9090",
+		DatabaseURL:       "postgresql://u:p@db.internal:5433/payment?sslmode=require",
+		DBMaxConns:        50,
+		KafkaBrokers:      []string{"redpanda-0:9092", "redpanda-1:9092", "[::1]:9092"},
+		KafkaReplication:  3,
+		InitialStock:      map[string]int{"TEA-1": 100, "CUP-9": 5},
+		PaymentLimitMinor: 5_000_000,
+		FaultFailRate:     0.25,
+		ShutdownTimeout:   30 * time.Second,
+		ShutdownDrain:     5 * time.Second,
+		LogLevel:          slog.LevelDebug,
 	}
 	if !reflect.DeepEqual(cfg, want) {
 		t.Fatalf("got %+v, want %+v", cfg, want)
@@ -104,6 +112,11 @@ func TestLoadInvalid(t *testing.T) {
 		{"one bad broker spoils the list", with("SAGA_KAFKA_BROKERS", "a:9092,b"), `"b" is not a host:port`},
 		{"replication zero", with("SAGA_KAFKA_REPLICATION", "0"), "SAGA_KAFKA_REPLICATION"},
 		{"replication too high", with("SAGA_KAFKA_REPLICATION", "40000"), "SAGA_KAFKA_REPLICATION"},
+		{"stock without units", with("SAGA_INVENTORY_STOCK", "TEA"), `"TEA" is not SKU=units`},
+		{"stock negative", with("SAGA_INVENTORY_STOCK", "TEA=-1"), "SAGA_INVENTORY_STOCK"},
+		{"payment limit zero", with("SAGA_PAYMENT_LIMIT_MINOR", "0"), "SAGA_PAYMENT_LIMIT_MINOR"},
+		{"fault rate one", with("SAGA_FAULT_FAIL_RATE", "1"), "SAGA_FAULT_FAIL_RATE"},
+		{"fault rate text", with("SAGA_FAULT_DROP_REPLY_RATE", "often"), "SAGA_FAULT_DROP_REPLY_RATE"},
 		{"shutdown timeout zero", with("SAGA_SHUTDOWN_TIMEOUT", "0"), "SAGA_SHUTDOWN_TIMEOUT"},
 		{"shutdown timeout text", with("SAGA_SHUTDOWN_TIMEOUT", "soon"), "SAGA_SHUTDOWN_TIMEOUT"},
 		{"shutdown drain negative", with("SAGA_SHUTDOWN_DRAIN", "-1s"), "SAGA_SHUTDOWN_DRAIN"},

@@ -1,0 +1,248 @@
+package e2e
+
+import (
+	"context"
+	"database/sql"
+	"fmt"
+	"io"
+	"log/slog"
+	"math/rand/v2"
+	"testing"
+	"time"
+
+	"github.com/twmb/franz-go/pkg/kfake"
+
+	"github.com/Nguyenngoctruong274/go-saga-orders/internal/inventory"
+	"github.com/Nguyenngoctruong274/go-saga-orders/internal/kafka"
+	"github.com/Nguyenngoctruong274/go-saga-orders/internal/message"
+	"github.com/Nguyenngoctruong274/go-saga-orders/internal/orchestrator"
+	"github.com/Nguyenngoctruong274/go-saga-orders/internal/order"
+	"github.com/Nguyenngoctruong274/go-saga-orders/internal/outbox"
+	"github.com/Nguyenngoctruong274/go-saga-orders/internal/participant"
+	"github.com/Nguyenngoctruong274/go-saga-orders/internal/payment"
+	"github.com/Nguyenngoctruong274/go-saga-orders/internal/postgres"
+	"github.com/Nguyenngoctruong274/go-saga-orders/internal/saga"
+	"github.com/Nguyenngoctruong274/go-saga-orders/internal/testdb"
+)
+
+var quiet = slog.New(slog.NewTextHandler(io.Discard, nil))
+
+const paymentLimit = 1_000_000
+
+// system is the three services wired as their main functions wire them.
+type system struct {
+	orders      *postgres.Store
+	orch        *orchestrator.Orchestrator
+	inventoryDB *sql.DB
+	paymentDB   *sql.DB
+	inventory   *participant.Runtime
+	payment     *participant.Runtime
+}
+
+func start(t *testing.T, stock map[string]int) *system {
+	t.Helper()
+	cluster, err := kfake.NewCluster(kfake.NumBrokers(1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(cluster.Close)
+	brokers := cluster.ListenAddrs()
+	client := func() *kafka.Client {
+		c, err := kafka.NewClient(kafka.Options{Brokers: brokers, Logger: quiet})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(c.Close)
+		return c
+	}
+	ordersKafka := client()
+	if err := ordersKafka.EnsureTopics(context.Background(), message.Topics(), 1); err != nil {
+		t.Fatal(err)
+	}
+
+	s := &system{}
+	// ordersd
+	var relay *outbox.Relay
+	s.orders = postgres.NewStore(testdb.New(t, postgres.Migrate), postgres.OnOutbox(func() { relay.Wake() }))
+	relay = outbox.New(s.orders, ordersKafka, quiet, outbox.Options{Interval: 20 * time.Millisecond})
+	s.orch = orchestrator.New(s.orders, quiet)
+	background(t, relay.Run)
+	consume(t, brokers, ordersKafka, orchestrator.Group, message.TopicSagaReplies, s.orch.HandleReply)
+
+	// inventoryd
+	s.inventoryDB = testdb.New(t, inventory.Migrate)
+	if err := inventory.Restock(context.Background(), s.inventoryDB, stock); err != nil {
+		t.Fatal(err)
+	}
+	invKafka := client()
+	s.inventory = participant.New(s.inventoryDB, invKafka, "inventoryd", inventory.Handlers(), quiet)
+	consume(t, brokers, invKafka, "inventoryd", message.TopicInventoryCommands, s.inventory.HandleCommand)
+
+	// paymentd
+	s.paymentDB = testdb.New(t, payment.Migrate)
+	payKafka := client()
+	s.payment = participant.New(s.paymentDB, payKafka, "paymentd", payment.Handlers(paymentLimit), quiet)
+	consume(t, brokers, payKafka, "paymentd", message.TopicPaymentCommands, s.payment.HandleCommand)
+	return s
+}
+
+func consume(t *testing.T, brokers []string, dl *kafka.Client, group, topic string, h kafka.Handler) {
+	t.Helper()
+	c, err := kafka.NewConsumer(kafka.ConsumerOptions{
+		Brokers: brokers, Group: group, Topics: []string{topic}, DeadLetters: dl, Logger: quiet,
+		RetryBase: 2 * time.Millisecond, RetryMax: 10 * time.Millisecond,
+	}, h)
+	if err != nil {
+		t.Fatal(err)
+	}
+	background(t, c.Run)
+}
+
+func background(t *testing.T, run func(context.Context) error) {
+	t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_ = run(ctx)
+	}()
+	t.Cleanup(func() {
+		cancel()
+		<-done
+	})
+}
+
+func (s *system) place(t *testing.T, customer string, items ...order.Item) order.Order {
+	t.Helper()
+	o, _, err := s.orch.PlaceOrder(context.Background(), order.Spec{CustomerID: customer, Currency: "VND", Items: items})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return o
+}
+
+// settled waits until the order is no longer pending and returns its
+// status and saga.
+func (s *system) settled(t *testing.T, id string) (order.Status, *saga.Saga) {
+	t.Helper()
+	deadline := time.Now().Add(20 * time.Second)
+	for {
+		o, err := s.orders.GetOrder(context.Background(), id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if o.Status != order.StatusPending {
+			sg, err := s.orders.SagaOf(context.Background(), order.Saga.Name, id)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return o.Status, sg
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("order %s still pending after 20s", id)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+func (s *system) stock(t *testing.T, sku string) inventory.Level {
+	t.Helper()
+	l, err := inventory.Levels(context.Background(), s.inventoryDB)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return l[sku]
+}
+
+func (s *system) authorization(t *testing.T, orderID string) (payment.Authorization, bool) {
+	t.Helper()
+	a, ok, err := payment.Get(context.Background(), s.paymentDB, orderID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return a, ok
+}
+
+func TestOrderIsConfirmedAcrossThreeServices(t *testing.T) {
+	s := start(t, map[string]int{"TEA": 10, "CUP": 5})
+	o := s.place(t, "cust-1", order.Item{SKU: "TEA", Quantity: 2, UnitPriceMinor: 45_000}, order.Item{SKU: "CUP", Quantity: 1, UnitPriceMinor: 30_000})
+	st, sg := s.settled(t, o.ID)
+	if st != order.StatusConfirmed || sg.State != saga.StateCompleted {
+		t.Fatalf("order %s, saga %s (%s)", st, sg.State, sg.Reason)
+	}
+	if l := s.stock(t, "TEA"); l != (inventory.Level{OnHand: 10, Reserved: 2}) {
+		t.Fatalf("TEA %+v", l)
+	}
+	if a, ok := s.authorization(t, o.ID); !ok || a != (payment.Authorization{AmountMinor: 120_000, Currency: "VND", Status: "authorized"}) {
+		t.Fatalf("authorization %+v", a)
+	}
+}
+
+func TestDeclinedPaymentGivesTheStockBack(t *testing.T) {
+	s := start(t, map[string]int{"WATCH": 3})
+	o := s.place(t, "cust-1", order.Item{SKU: "WATCH", Quantity: 1, UnitPriceMinor: paymentLimit + 1})
+	st, sg := s.settled(t, o.ID)
+	if st != order.StatusRejected || sg.Steps[0].Status != saga.StepCompensated || sg.Steps[1].Status != saga.StepFailed {
+		t.Fatalf("order %s, steps %+v", st, sg.Steps)
+	}
+	if l := s.stock(t, "WATCH"); l.Reserved != 0 {
+		t.Fatalf("stock still held after the decline: %+v", l)
+	}
+	if _, ok := s.authorization(t, o.ID); ok {
+		t.Fatal("a declined payment left an authorization")
+	}
+}
+
+func TestOutOfStockNeverReachesPayment(t *testing.T) {
+	s := start(t, map[string]int{"TEA": 1})
+	o := s.place(t, "cust-1", order.Item{SKU: "TEA", Quantity: 2, UnitPriceMinor: 1_000})
+	st, sg := s.settled(t, o.ID)
+	if st != order.StatusRejected || sg.Steps[0].Status != saga.StepFailed || sg.Steps[1].Status != saga.StepPending {
+		t.Fatalf("order %s, steps %+v", st, sg.Steps)
+	}
+	if _, ok := s.authorization(t, o.ID); ok {
+		t.Fatal("payment was asked for an order that was never reserved")
+	}
+}
+
+// TestUnderFaults runs 24 orders for 16 units of stock while both
+// participants fail a third of their commands on receipt and lose a third
+// of their replies after committing. Every order must settle, exactly 16
+// must be confirmed, and the books of the three services must agree:
+// what inventoryd holds and what paymentd authorized is exactly the
+// confirmed orders, nothing twice and nothing for a rejected order.
+func TestUnderFaults(t *testing.T) {
+	const units, buyers, price = 16, 24, 10_000
+	s := start(t, map[string]int{"TEA": units})
+	for i, rt := range []*participant.Runtime{s.inventory, s.payment} {
+		rt.InjectFaults(participant.Faults{FailBefore: 0.33, DropReply: 0.33, Rand: rand.New(rand.NewPCG(uint64(i), 42))})
+	}
+	var ids []string
+	for i := range buyers {
+		ids = append(ids, s.place(t, fmt.Sprintf("cust-%d", i), order.Item{SKU: "TEA", Quantity: 1, UnitPriceMinor: price}).ID)
+	}
+	confirmed := 0
+	for _, id := range ids {
+		st, sg := s.settled(t, id)
+		a, authorized := s.authorization(t, id)
+		switch st {
+		case order.StatusConfirmed:
+			confirmed++
+			if !authorized || a.Status != "authorized" || a.AmountMinor != price {
+				t.Errorf("confirmed order %s has authorization %+v", id, a)
+			}
+		case order.StatusRejected:
+			if authorized && a.Status == "authorized" {
+				t.Errorf("rejected order %s left money held", id)
+			}
+		default:
+			t.Errorf("order %s ended %s: %s", id, st, sg.Reason)
+		}
+	}
+	if confirmed != units {
+		t.Fatalf("%d orders confirmed for %d units", confirmed, units)
+	}
+	if l := s.stock(t, "TEA"); l != (inventory.Level{OnHand: units, Reserved: units}) {
+		t.Fatalf("stock %+v, want every unit held once", l)
+	}
+}
