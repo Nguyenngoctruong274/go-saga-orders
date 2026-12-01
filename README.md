@@ -81,7 +81,7 @@ effect is a message.
 
 | Package | Responsibility |
 |---|---|
-| `cmd/ordersd` | Orders API and the saga orchestrator |
+| `cmd/ordersd` | Orders API and the saga orchestrator; `ordersd sagas failed\|replay` for operators |
 | `cmd/inventoryd` | Stock and reservations; answers `reserve` and `release` |
 | `cmd/paymentd` | Payment authorizations; answers `authorize` and `void` |
 | `internal/config` | Environment configuration with validation, shared by the three daemons |
@@ -96,7 +96,7 @@ effect is a message.
 | `internal/outbox` | The relay loop: publishes the outbox on wake-up or poll, drains backlogs, backs off on failure, prunes old rows |
 | `internal/testdb` | An isolated PostgreSQL schema per test |
 
-| `internal/orchestrator` | Places orders and applies replies: inbox, row lock, transition and commands in one transaction; the local confirm step; dead-letters what can never apply |
+| `internal/orchestrator` | Places orders and applies replies: inbox, row lock, transition and commands in one transaction; the local confirm step; dead-letters what can never apply; sweeps timeouts; lists and replays failed sagas |
 
 | `internal/participant` | The participants' runtime: inbox, effect and stored reply in one transaction, the reply published after commit and resent on redelivery; fault injection; the daemon wiring |
 | `internal/inventory` | inventoryd's domain: stock, reservations held and released per order, tombstones for releases that come first |
@@ -140,13 +140,14 @@ makes the whole state machine unit-testable and fuzzable.
 
 A **definition** is an ordered list of steps. Each step names an action
 command (`inventory.reserve`), an optional compensation (`inventory.release`),
-a per-attempt timeout and an attempt budget. The order saga is:
+a per-attempt timeout, an attempt budget and a retry backoff. The order
+saga is:
 
-| Step | Action | Compensation | Notes |
-|---|---|---|---|
-| `reserve` | `inventory.reserve` | `inventory.release` | |
-| `pay` | `payment.authorize` | `payment.void` | |
-| `confirm` | `order.confirm` | none | the pivot: local, cannot be undone, so it goes last |
+| Step | Action | Compensation | Timeout | Attempts | Backoff | Notes |
+|---|---|---|---|---|---|---|
+| `reserve` | `inventory.reserve` | `inventory.release` | 10s | 3 | 0.5s doubling, ≤ 5s | |
+| `pay` | `payment.authorize` | `payment.void` | 10s | 3 | 0.5s doubling, ≤ 5s | |
+| `confirm` | `order.confirm` | none | 10s | 3 | none | the pivot: local, cannot be undone, so it goes last |
 
 ```mermaid
 stateDiagram-v2
@@ -159,6 +160,7 @@ stateDiagram-v2
     compensating --> compensating: compensation succeeded, previous step<br/>retry / timeout, attempts left
     compensating --> compensated: nothing left to undo
     compensating --> failed: compensation refused or exhausted
+    failed --> compensating: Replay (operator)
     completed --> [*]
     compensated --> [*]
     failed --> [*]
@@ -186,7 +188,16 @@ The rules the tests and the fuzzer pin down:
   that never happened (day 6).
 - **Compensations get their own budget** and the same timeout. One that is
   refused, or keeps timing out, moves the saga to `failed`: nothing more
-  happens automatically, an operator inspects and replays it (day 7).
+  happens automatically: the saga is dead-lettered until an operator
+  replays it.
+- **Backoff.** A retry (after `retry` or a timeout) is sent after the
+  step's backoff, doubling with each attempt up to a cap; a first attempt,
+  including a step's first compensation, goes at once. The deadline counts
+  the full timeout from the end of the backoff, so a held-back command is
+  never timed out before it is sent.
+- **Replay** is the only way out of `failed`: the refused compensation is
+  sent again with a fresh budget and the saga resumes compensating. It
+  can fail again and be replayed again.
 - **Pivots.** A step without a compensation stands if a later step fails;
   definitions put such steps last.
 - **Abort** of a pending saga compensates it on the spot; of a running one
@@ -198,8 +209,8 @@ The rules the tests and the fuzzer pin down:
   (`step_sent`, `step_failed`, `compensation_sent`, `compensated`, ...)
   that becomes the order's timeline in the API.
 
-`FuzzSagaInvariants` feeds a four-step definition random replies, timeouts
-and aborts, including stale attempts, wrong steps, other sagas and unknown
+`FuzzSagaInvariants` feeds a four-step definition random replies, timeouts,
+aborts and replays, including stale attempts, wrong steps, other sagas and unknown
 outcomes, and checks all of the above after every operation; CI runs it
 for 20 seconds on each push.
 
@@ -311,16 +322,16 @@ polled, or skip failed records, makes two of them fail.
 ## Storage and the outbox
 
 `ordersd` owns one PostgreSQL database (the participants will have their
-own). Its schema is one migration, applied at start under an advisory
-lock:
+own). Its schema is in embedded migrations, applied at start under an
+advisory lock:
 
 | Table | Holds |
 |---|---|
 | `orders` | The order: customer, items, total in minor units, currency, status (`pending`, `confirmed`, `rejected`, `failed`) |
-| `sagas` | One row per saga: state, the step in flight, version, reason, deadline of the command in flight (indexed for the timeout sweeper of day 7); unique per (definition, order) |
+| `sagas` | One row per saga: state, the step in flight, version, reason, deadline of the command in flight (indexed for the timeout sweeper); unique per (definition, order) |
 | `saga_steps` | Each step's status, attempt (the fencing token), tries, deadline, last reason |
 | `saga_events` | The timeline, append-only, numbered per saga |
-| `outbox` | Records to publish: topic, key, value, headers; `published_at` once relayed |
+| `outbox` | Records to publish: topic, key, value, headers; `available_at` (later than now for a retry in its backoff); `published_at` once relayed |
 
 The CHECK constraints restate the domain: a running or compensating saga
 has exactly one step in flight and a deadline, a finished one has
@@ -434,6 +445,59 @@ with stand-in participants that answer by a rule: one order is
 confirmed, the other's payment is declined and its stock released, with
 exactly the commands each path needs.
 
+## Timeouts, retries and dead letters
+
+Replies get lost: a participant is down, its reply is dropped, a
+partition stalls. Every command in flight has a deadline, stored on the
+saga row (`sagas.deadline`, indexed), and ordersd sweeps for overdue ones
+every `SAGA_TIMEOUT_SWEEP`:
+
+```
+SELECT id FROM sagas WHERE deadline <= $now ORDER BY deadline LIMIT 100 FOR UPDATE SKIP LOCKED
+```
+
+Each overdue saga is then moved in its own transaction, under the same
+row lock replies take, so a reply and a timeout racing for one saga take
+turns: whichever comes second finds the attempt settled and does nothing
+(`TestAReplyBeforeTheSweepWins`). Sagas locked at that moment are skipped
+and picked up by the next sweep. Every instance sweeps; no leader is
+needed.
+
+**Backoff lives in the outbox.** A retried command is written to the
+outbox with `available_at = now() + backoff`, on the database's clock,
+and the relay only publishes rows that are due, so instances with skewed
+clocks agree on when a retry goes out. A saga has nothing queued behind a
+held-back command (it waits for that command's reply), so holding it back
+does not reorder anything; and if the saga moves on while the command is
+still held (an abort), the held row is withdrawn in the same transaction,
+since its attempt could no longer be answered. Held rows do not count as
+outbox backlog.
+
+**Giving up.** After the last attempt a forward step's outcome is
+unknown, so it is compensated along with everything before it
+(`TestLostRepliesAreRetriedWithBackoffThenCompensated`). A compensation
+that keeps timing out, or is refused, fails the saga and its order:
+nothing more can be done safely without a person.
+
+**Dead letters and replay.** Failed sagas are the dead letters. An
+operator lists them and, once the cause is fixed, replays one:
+
+```console
+$ ordersd sagas failed
+SAGA                                  ORDER                                 FAILED AT             REASON
+0193c6e2-...                          0193c6e2-...                          2026-11-18T03:12:44Z  compensation of reserve timed out: no reply after 3 attempts
+
+$ ordersd sagas replay 0193c6e2-... "truong: inventoryd restored after the disk filled up"
+saga 0193c6e2-... replayed: now compensating, order 0193c6e2-... goes back to pending until it finishes
+```
+
+The commands use the daemon's configuration and database and can run
+while it serves: a replay is an ordinary transition, and the running
+relay publishes the compensation it queued. The note goes on the saga's
+timeline (`replayed`), and the order is `pending` until the replayed
+compensation settles it (`TestTimedOutCompensationIsDeadLetteredAndReplayed`).
+Day 8 puts the same two operations behind the API.
+
 ## Participants
 
 `inventoryd` and `paymentd` each own a database and consume their own
@@ -493,6 +557,11 @@ in-memory Kafka.
   their replies. Every order settles, exactly 16 are confirmed, inventoryd
   holds exactly 16 units, paymentd holds exactly the confirmed amounts,
   and no rejected order has money or stock held.
+- **Payment outage** (`TestPaymentOutage`): paymentd fails every command
+  while an order waits for its authorization. Three timeouts later the
+  saga compensates; when paymentd comes back it handles the three late
+  authorizations and then the void, in partition order, and ends with the
+  authorization voided and the stock back on the shelf.
 
 The real binaries were run the same way against a local broker and
 PostgreSQL, inventoryd with both fault rates at 0.3: one order confirmed,
@@ -515,6 +584,7 @@ invalid variable at once and exits.
 | `SAGA_PAYMENT_LIMIT_MINOR` | `10000000` | paymentd: authorizations above this amount, in minor units, are declined |
 | `SAGA_FAULT_FAIL_RATE` | `0` | inventoryd, paymentd: chance (0 to below 1) that a command fails on receipt, for chaos runs |
 | `SAGA_FAULT_DROP_REPLY_RATE` | `0` | inventoryd, paymentd: chance that a reply is lost after its effect committed |
+| `SAGA_TIMEOUT_SWEEP` | `1s` | ordersd: how often commands past their deadline are looked for (at least `10ms`) |
 | `SAGA_LOG_LEVEL` | `info` | `debug`, `info`, `warn` or `error` |
 | `SAGA_SHUTDOWN_TIMEOUT` | `15s` | Time for in-flight requests to finish after the listener closes |
 | `SAGA_SHUTDOWN_DRAIN` | `0s` | Time to keep serving with `/readyz` failing before the listener closes |
@@ -527,7 +597,7 @@ invalid variable at once and exits.
 - [x] **Day 4**: Schema and store: orders, sagas, steps, outbox; saga creation and step transitions in one transaction; outbox relay to Kafka, ordered per saga
 - [x] **Day 5**: Orchestrator: consume replies, advance or compensate, inbox for idempotent replies, recovery of in-flight sagas after a crash
 - [x] **Day 6**: Participants: inventoryd (reserve, release) and paymentd (authorize, void) with inbox deduplication and fault injection; end-to-end happy path and compensation
-- [ ] **Day 7**: Timeouts and retries: step deadlines, backoff for retriable replies, timeout triggers compensation, dead-lettered sagas, operator replay
+- [x] **Day 7**: Timeouts and retries: step deadlines, backoff for retriable replies, timeout triggers compensation, dead-lettered sagas, operator replay
 - [ ] **Day 8**: API: `POST /v1/orders`, `GET /v1/orders/{id}` with the saga timeline, `GET /v1/sagas`, abort and replay; end-to-end tests over Kafka and PostgreSQL
 - [ ] **Day 9**: Choreography mode with the same participants; orchestration vs choreography compared; metrics and alerts
 - [ ] **Day 10**: Docker stack (three daemons, Redpanda, PostgreSQL, Prometheus), benchmarks, design decisions, v1.0.0
