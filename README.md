@@ -19,7 +19,9 @@ to every order.
 [Run it](#quick-start) · [Saga lifecycle](#saga-lifecycle) ·
 [Messages and Kafka](#messages-and-kafka) ·
 [Storage and the outbox](#storage-and-the-outbox) ·
-[Orchestration](#orchestration) · [Participants](#participants) ·
+[Orchestration](#orchestration) ·
+[Timeouts, retries and dead letters](#timeouts-retries-and-dead-letters) ·
+[Participants](#participants) · [API](#api) ·
 [Configuration](#configuration) · [Roadmap](#roadmap)
 
 Built in public over ten days, one tested increment a day
@@ -34,7 +36,10 @@ orchestrator that drives each order's saga from the participants' replies,
 exactly once per reply through an inbox (day 5), and the two participants,
 inventoryd and paymentd, which turn each command into exactly one effect
 and one reply however often Kafka delivers it, proven end to end under
-injected faults (day 6).
+injected faults (day 6), and timeouts with backoff, compensation of steps
+whose outcome is unknown, and dead-lettered sagas an operator can replay
+(day 7), and the HTTP API: idempotent order placement, each order with its
+saga's timeline, and the operators' saga list, abort and replay (day 8).
 
 ## Why
 
@@ -85,7 +90,7 @@ effect is a message.
 | `cmd/inventoryd` | Stock and reservations; answers `reserve` and `release` |
 | `cmd/paymentd` | Payment authorizations; answers `authorize` and `void` |
 | `internal/config` | Environment configuration with validation, shared by the three daemons |
-| `internal/httpapi` | Probes (`/healthz`, `/readyz`), request ids; the `/v1` API from day 8 |
+| `internal/httpapi` | Probes (`/healthz`, `/readyz`), request ids; in ordersd the `/v1` API: orders, and the operators' saga routes behind a bearer token |
 | `internal/service` | Shared lifecycle: tagged JSON logger, HTTP server, graceful shutdown that fails readiness first |
 | `internal/saga` | Domain: saga definitions, the instance state machine with fenced attempts, deadlines, retries and compensation, and the timeline; no I/O |
 | `internal/message` | Contracts: the versioned JSON envelope, typed payloads, topics and headers, UUIDv7 ids, conversion between saga commands/replies and envelopes; no Kafka dependency |
@@ -115,7 +120,15 @@ make run-payment     # :8082, in another shell
 
 curl -s localhost:8080/healthz   # {"status":"ok"}
 curl -s localhost:8080/readyz    # {"status":"ready"}
+
+curl -s -X POST localhost:8080/v1/orders \
+  -H 'Content-Type: application/json' -H 'Idempotency-Key: checkout-1' \
+  -d '{"customer_id":"cust-1","currency":"VND","items":[{"sku":"TEA-1","quantity":2,"unit_price_minor":45000}]}'
+curl -s localhost:8080/v1/orders/<id>   # status and the saga's timeline
 ```
+
+The operators' saga API is off unless ordersd gets a token:
+`SAGA_ADMIN_TOKEN=$(openssl rand -hex 32) make run-orders`.
 
 `make test` runs the unit tests with the race detector (PostgreSQL tests
 skip); `make test-db` runs them all against the compose PostgreSQL; `make lint` runs
@@ -496,7 +509,7 @@ while it serves: a replay is an ordinary transition, and the running
 relay publishes the compensation it queued. The note goes on the saga's
 timeline (`replayed`), and the order is `pending` until the replayed
 compensation settles it (`TestTimedOutCompensationIsDeadLetteredAndReplayed`).
-Day 8 puts the same two operations behind the API.
+The same two operations, and abort, are in the [API](#api).
 
 ## Participants
 
@@ -567,6 +580,56 @@ The real binaries were run the same way against a local broker and
 PostgreSQL, inventoryd with both fault rates at 0.3: one order confirmed,
 one declined with its reservation released.
 
+## API
+
+ordersd serves JSON over HTTP. Money is an integer in the currency's
+minor unit, times are RFC 3339 in UTC, ids are UUIDv7, and every response
+carries an `X-Request-Id` (the caller's, if it sent a plausible one).
+Errors have one shape:
+
+```json
+{"error": {"code": "invalid_order", "message": "invalid order: currency \"vnd\" is not an ISO 4217 code"}}
+```
+
+| Method and path | | Answers |
+|---|---|---|
+| `POST /v1/orders` | public | `201` with `Location` and the order; `200` and `Idempotent-Replayed: true` for a repeated `Idempotency-Key`; `422` `invalid_order` or `idempotency_key_reused` |
+| `GET /v1/orders/{id}` | public | the order, its saga's steps and the whole timeline; `404` |
+| `GET /v1/sagas?state=&limit=&cursor=` | admin | a page of sagas, newest first (`limit` 1 to 500, default 50), and `next_cursor` while there is more |
+| `GET /v1/sagas/{id}` | admin | the saga with steps and timeline |
+| `POST /v1/sagas/{id}/abort` `{"reason": "..."}` | admin | stops a saga still going forward and compensates it, the step in flight included; `409` `not_abortable` once it is compensating or finished |
+| `POST /v1/sagas/{id}/replay` `{"note": "..."}` | admin | replays a failed saga's compensation; `409` `not_failed` otherwise |
+
+**Idempotent placement.** A client that times out on `POST /v1/orders`
+cannot know whether the order was placed. With an `Idempotency-Key` it
+retries safely: the key is unique per customer in the database
+(`orders_idempotency`), and a repeat returns the order the first request
+placed, in whatever state it is now, without queuing anything. The
+request's fingerprint (customer, currency, items, hashed with
+length-prefixed fields) is stored with the key, so the same key with a
+different order is refused instead of silently answered with the wrong
+one. Eight identical requests racing place one order and one reservation
+(`TestIdempotentPlaceOrder`).
+
+**Operators.** The saga routes exist only when `SAGA_ADMIN_TOKEN` is set
+(at least 32 characters) and require it as a bearer token, compared in
+constant time; the token is never logged or echoed in a configuration
+error. Abort and replay require a reason or a note saying who and why,
+which goes on the saga's timeline and, for an abort, becomes the order's
+reason. Listing is keyset-paginated on `(created_at, id)`, with indexes
+for it, so pages stay stable while new orders arrive. `ordersd sagas
+failed|replay` does the same from a shell next to the database.
+
+**Bodies** are limited to 1 MiB, must be `application/json`, and must be
+one JSON object without unknown fields. Internal errors answer `500` with
+no detail and are logged with the request id.
+
+**End to end** (`internal/e2e`, over HTTP): an order is placed, polled
+until confirmed with its full timeline, retried with its key without
+reserving twice, and found in the saga list; and an order stuck on an
+unreachable paymentd is aborted through the API, its late authorization
+voided and its stock released once paymentd returns.
+
 ## Configuration
 
 All three daemons read the same variables; each deployment sets its own
@@ -584,6 +647,7 @@ invalid variable at once and exits.
 | `SAGA_PAYMENT_LIMIT_MINOR` | `10000000` | paymentd: authorizations above this amount, in minor units, are declined |
 | `SAGA_FAULT_FAIL_RATE` | `0` | inventoryd, paymentd: chance (0 to below 1) that a command fails on receipt, for chaos runs |
 | `SAGA_FAULT_DROP_REPLY_RATE` | `0` | inventoryd, paymentd: chance that a reply is lost after its effect committed |
+| `SAGA_ADMIN_TOKEN` | *(empty)* | ordersd: bearer token of the operators' `/v1/sagas` API, at least 32 characters; empty leaves that API out |
 | `SAGA_TIMEOUT_SWEEP` | `1s` | ordersd: how often commands past their deadline are looked for (at least `10ms`) |
 | `SAGA_LOG_LEVEL` | `info` | `debug`, `info`, `warn` or `error` |
 | `SAGA_SHUTDOWN_TIMEOUT` | `15s` | Time for in-flight requests to finish after the listener closes |
@@ -598,7 +662,7 @@ invalid variable at once and exits.
 - [x] **Day 5**: Orchestrator: consume replies, advance or compensate, inbox for idempotent replies, recovery of in-flight sagas after a crash
 - [x] **Day 6**: Participants: inventoryd (reserve, release) and paymentd (authorize, void) with inbox deduplication and fault injection; end-to-end happy path and compensation
 - [x] **Day 7**: Timeouts and retries: step deadlines, backoff for retriable replies, timeout triggers compensation, dead-lettered sagas, operator replay
-- [ ] **Day 8**: API: `POST /v1/orders`, `GET /v1/orders/{id}` with the saga timeline, `GET /v1/sagas`, abort and replay; end-to-end tests over Kafka and PostgreSQL
+- [x] **Day 8**: API: `POST /v1/orders`, `GET /v1/orders/{id}` with the saga timeline, `GET /v1/sagas`, abort and replay; end-to-end tests over Kafka and PostgreSQL
 - [ ] **Day 9**: Choreography mode with the same participants; orchestration vs choreography compared; metrics and alerts
 - [ ] **Day 10**: Docker stack (three daemons, Redpanda, PostgreSQL, Prometheus), benchmarks, design decisions, v1.0.0
 
