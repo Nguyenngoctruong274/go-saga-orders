@@ -11,6 +11,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/Nguyenngoctruong274/go-saga-orders/internal/choreography"
 	"github.com/Nguyenngoctruong274/go-saga-orders/internal/config"
 	"github.com/Nguyenngoctruong274/go-saga-orders/internal/httpapi"
 	"github.com/Nguyenngoctruong274/go-saga-orders/internal/kafka"
@@ -114,19 +115,48 @@ func run() error {
 		logger.Info("outbox relay stopped")
 	}()
 
-	// The orchestrator applies participants' replies as a member of one
-	// consumer group, so several ordersd instances share the partitions of
-	// saga.replies. It stops with the shutdown signal (in-flight replies
-	// finish and are committed) and before the database closes.
 	reg := metrics.NewRegistry(logger)
 	metrics.RegisterProcess(reg, time.Now())
 	orch := orchestrator.New(store, logger, orchestrator.WithMetrics(orchestrator.NewMetrics(reg, store)))
-	consumerOpts := kafka.ConsumerOptions{
-		Brokers: cfg.KafkaBrokers, Group: orchestrator.Group, Topics: []string{message.TopicSagaReplies},
-		DeadLetters: kc, Logger: logger,
-	}
+	// Inbox entries (replies, or events in choreography mode) are kept a
+	// week, well beyond the retention of the topics, so nothing can be
+	// replayed after its entry is gone.
+	go orch.PruneInbox(ctx, 7*24*time.Hour, time.Hour)
+
+	// In orchestration mode ordersd applies participants' replies as a
+	// member of one consumer group, so several instances share the
+	// partitions of saga.replies, and sweeps for timeouts. In choreography
+	// mode it only listens for the events that settle an order. Either
+	// consumer stops with the shutdown signal (in-flight records finish
+	// and are committed) and before the database closes.
+	consumerOpts := kafka.ConsumerOptions{Brokers: cfg.KafkaBrokers, DeadLetters: kc, Logger: logger}
 	kafka.Instrument(reg, &consumerOpts)
-	consumer, err := kafka.NewConsumer(consumerOpts, orch.HandleReply)
+	api := httpapi.Options{Metrics: reg}
+	var handle kafka.Handler
+	switch cfg.Mode {
+	case config.Choreography:
+		ch := choreography.NewOrders(store, logger)
+		consumerOpts.Group, consumerOpts.Topics, handle = choreography.OrdersGroup, []string{message.TopicOrderEvents}, ch.HandleEvent
+		api.Orders = ch
+		logger.Info("choreography mode: no sagas, timeouts or operator API")
+	default:
+		consumerOpts.Group, consumerOpts.Topics, handle = orchestrator.Group, []string{message.TopicSagaReplies}, orch.HandleReply
+		api.Orders, api.Sagas, api.AdminToken = orch, orch, cfg.AdminToken
+		if cfg.AdminToken == "" {
+			logger.Info("admin API disabled: SAGA_ADMIN_TOKEN is not set")
+		}
+		// The sweeper retries commands whose reply never came and, once
+		// their attempts are spent, compensates; with several instances
+		// each sweeps, and the saga's row lock lets one of them move a
+		// given saga.
+		sweepDone := make(chan struct{})
+		go func() {
+			defer close(sweepDone)
+			orch.RunTimeouts(ctx, cfg.TimeoutSweep)
+		}()
+		defer func() { <-sweepDone }()
+	}
+	consumer, err := kafka.NewConsumer(consumerOpts, handle)
 	if err != nil {
 		return err
 	}
@@ -134,25 +164,13 @@ func run() error {
 	go func() {
 		defer close(consumerDone)
 		if err := consumer.Run(ctx); err != nil {
-			logger.Error("reply consumer stopped", slog.Any("error", err))
+			logger.Error("consumer stopped", slog.Any("error", err))
 		}
 	}()
 	defer func() {
 		<-consumerDone
-		logger.Info("reply consumer stopped")
+		logger.Info("consumer stopped")
 	}()
-	// Inbox entries are kept a week, well beyond the retention of
-	// saga.replies, so no reply can be replayed after its entry is gone.
-	go orch.PruneInbox(ctx, 7*24*time.Hour, time.Hour)
-	// The sweeper retries commands whose reply never came and, once their
-	// attempts are spent, compensates; with several instances each sweeps,
-	// and the saga's row lock lets one of them move a given saga.
-	sweepDone := make(chan struct{})
-	go func() {
-		defer close(sweepDone)
-		orch.RunTimeouts(ctx, cfg.TimeoutSweep)
-	}()
-	defer func() { <-sweepDone }()
 
 	srv := service.New(logger, service.Options{
 		Addr:            cfg.HTTPAddr,
@@ -165,10 +183,6 @@ func run() error {
 			return kc.Ping(ctx)
 		},
 	})
-	if cfg.AdminToken == "" {
-		logger.Info("admin API disabled: SAGA_ADMIN_TOKEN is not set")
-	}
-	return srv.Run(ctx, httpapi.NewHandler(logger, httpapi.Options{
-		Ready: srv.Ready, Orders: orch, AdminToken: cfg.AdminToken, Metrics: reg,
-	}))
+	api.Ready = srv.Ready
+	return srv.Run(ctx, httpapi.NewHandler(logger, api))
 }

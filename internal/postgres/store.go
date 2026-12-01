@@ -70,21 +70,9 @@ func (s *Store) CreateOrder(ctx context.Context, o order.Order, sg *saga.Saga, o
 	if sg.Subject != o.ID {
 		return fmt.Errorf("create order %s: saga %s is about %q", o.ID, sg.ID, sg.Subject)
 	}
-	items, err := json.Marshal(o.Items)
-	if err != nil {
-		return fmt.Errorf("create order %s: %w", o.ID, err)
-	}
 	return s.inTx(ctx, "create order", out, func(tx *sql.Tx) error {
-		if _, err := tx.ExecContext(ctx, `
-			INSERT INTO orders (id, customer_id, items, amount_minor, currency, status, idempotency_key, fingerprint, created_at, updated_at)
-			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $9)`,
-			o.ID, o.CustomerID, items, o.AmountMinor, o.Currency, string(o.Status),
-			nullString(o.IdempotencyKey), nullString(o.Fingerprint), o.CreatedAt); err != nil {
-			var pqErr *pq.Error
-			if errors.As(err, &pqErr) && pqErr.Code == "23505" && pqErr.Constraint == "orders_idempotency" {
-				return fmt.Errorf("create order %s: %w", o.ID, ErrDuplicateKey)
-			}
-			return fmt.Errorf("create order %s: %w", o.ID, mapConflict(err))
+		if err := insertOrder(ctx, tx, o); err != nil {
+			return err
 		}
 		deadline, _ := sg.Deadline()
 		if _, err := tx.ExecContext(ctx, `
@@ -102,6 +90,68 @@ func (s *Store) CreateOrder(ctx context.Context, o order.Order, sg *saga.Saga, o
 		}
 		return insertOutbox(ctx, tx, sg.ID, out)
 	})
+}
+
+// CreateOrderWithEvent stores a new order and the event announcing it
+// (order.placed, in choreography mode) in one transaction. There is no
+// saga: the services move the order on by reacting to each other's
+// events.
+func (s *Store) CreateOrderWithEvent(ctx context.Context, o order.Order, event message.Record) error {
+	return s.inTx(ctx, "create order", []message.Record{event}, func(tx *sql.Tx) error {
+		if err := insertOrder(ctx, tx, o); err != nil {
+			return err
+		}
+		return insertOutbox(ctx, tx, o.ID, []message.Record{event})
+	})
+}
+
+func insertOrder(ctx context.Context, tx *sql.Tx, o order.Order) error {
+	items, err := json.Marshal(o.Items)
+	if err != nil {
+		return fmt.Errorf("create order %s: %w", o.ID, err)
+	}
+	if _, err := tx.ExecContext(ctx, `
+		INSERT INTO orders (id, customer_id, items, amount_minor, currency, status, idempotency_key, fingerprint, created_at, updated_at)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $9)`,
+		o.ID, o.CustomerID, items, o.AmountMinor, o.Currency, string(o.Status),
+		nullString(o.IdempotencyKey), nullString(o.Fingerprint), o.CreatedAt); err != nil {
+		var pqErr *pq.Error
+		if errors.As(err, &pqErr) && pqErr.Code == "23505" && pqErr.Constraint == "orders_idempotency" {
+			return fmt.Errorf("create order %s: %w", o.ID, ErrDuplicateKey)
+		}
+		return fmt.Errorf("create order %s: %w", o.ID, mapConflict(err))
+	}
+	return nil
+}
+
+// SettleOrder records event eventID (once: a redelivery returns
+// ErrDuplicate) and moves a pending order to status. An order that is no
+// longer pending is left as it is; the event is still recorded. It
+// reports whether the order moved.
+func (s *Store) SettleOrder(ctx context.Context, eventID, orderID string, status order.Status, at time.Time) (bool, error) {
+	var moved bool
+	err := s.inTx(ctx, "settle order", nil, func(tx *sql.Tx) error {
+		res, err := tx.ExecContext(ctx, `
+			INSERT INTO inbox (message_id, saga_id) VALUES ($1, $2) ON CONFLICT (message_id) DO NOTHING`, eventID, orderID)
+		if err != nil {
+			return fmt.Errorf("settle order %s: inbox: %w", orderID, err)
+		}
+		if n, _ := res.RowsAffected(); n == 0 {
+			return fmt.Errorf("settle order %s: event %s: %w", orderID, eventID, ErrDuplicate)
+		}
+		if status == order.StatusPending {
+			return nil
+		}
+		res, err = tx.ExecContext(ctx, `UPDATE orders SET status = $2, updated_at = $3 WHERE id = $1 AND status = 'pending'`,
+			orderID, string(status), at)
+		if err != nil {
+			return fmt.Errorf("settle order %s: %w", orderID, err)
+		}
+		n, _ := res.RowsAffected()
+		moved = n == 1
+		return nil
+	})
+	return moved, err
 }
 
 // SaveSaga writes a transition of sg, which was read at version

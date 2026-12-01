@@ -190,7 +190,7 @@ func TestUnmarshal(t *testing.T) {
 		{"empty object", `{}`, ErrInvalid, "id is required"},
 		{"too big", `{"version":1,"payload":"` + strings.Repeat("x", MaxSize) + `"}`, ErrInvalid, "at most"},
 		{"reply without causation", string(encoded(t, reply)), ErrInvalid, "causation_id"},
-		{"bad kind", strings.Replace(string(good), `"kind":"command"`, `"kind":"event"`, 1), ErrInvalid, `kind "event"`},
+		{"bad kind", strings.Replace(string(good), `"kind":"command"`, `"kind":"notice"`, 1), ErrInvalid, `kind "notice"`},
 		{"attempt zero", strings.Replace(string(good), `"attempt":1`, `"attempt":0`, 1), ErrInvalid, "attempt"},
 	}
 	for _, tt := range tests {
@@ -330,7 +330,7 @@ func TestTopics(t *testing.T) {
 		}
 	}
 	specs := Topics()
-	if len(specs) != 6 || specs[0].Name != TopicInventoryCommands || specs[1].Name != "inventory.commands.dlq" || specs[0].Partitions != Partitions {
+	if len(specs) != 8 || specs[6].Name != TopicOrderEvents || specs[0].Name != TopicInventoryCommands || specs[1].Name != "inventory.commands.dlq" || specs[0].Partitions != Partitions {
 		t.Fatalf("topics = %+v", specs)
 	}
 }
@@ -390,4 +390,37 @@ func FuzzUnmarshal(f *testing.F) {
 			t.Fatalf("round trip changed the envelope: %+v != %+v", again, e)
 		}
 	})
+}
+
+func TestNewEvent(t *testing.T) {
+	p := OrderEventPayload{OrderID: "order-1", Items: []Item{{SKU: "TEA", Quantity: 2}}, AmountMinor: 90_000, Currency: "VND"}
+	e, err := NewEvent(EventInventoryReserved, "inventoryd", "evt-0", "", p, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if e.Kind != KindEvent || e.SagaID != "order-1" || e.Subject != "order-1" || e.CausationID != "evt-0" || e.Step != EventInventoryReserved {
+		t.Fatalf("event %+v", e)
+	}
+	rec, err := Encode(TopicOrderEvents, e)
+	if err != nil {
+		t.Fatal(err)
+	}
+	back, err := Decode(rec)
+	if err != nil || string(rec.Key) != "order-1" {
+		t.Fatalf("decode: %v, key %s", err, rec.Key)
+	}
+	var got OrderEventPayload
+	if err := back.DecodePayload(&got); err != nil || got.AmountMinor != 90_000 || got.Items[0].SKU != "TEA" {
+		t.Fatalf("payload %+v, %v", got, err)
+	}
+
+	bad := p
+	bad.Currency = "dong"
+	if _, err := NewEvent(EventOrderPlaced, "ordersd", "", "", bad, time.Now()); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("invalid payload: %v", err)
+	}
+	e.Outcome = "succeeded"
+	if err := e.Validate(); !errors.Is(err, ErrInvalid) {
+		t.Fatal("an event with an outcome passed validation")
+	}
 }

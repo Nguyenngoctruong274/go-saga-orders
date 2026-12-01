@@ -26,8 +26,9 @@ type Options struct {
 	// Orders serves the /v1 API; nil serves only the probes (the
 	// participants).
 	Orders Orders
-	// AdminToken guards the operators' /v1/sagas routes, sent as a bearer
-	// token; empty leaves those routes out.
+	// Sagas serves the operators' /v1/sagas routes, guarded by AdminToken,
+	// sent as a bearer token; without either the routes are left out.
+	Sagas      Sagas
 	AdminToken string
 	// Metrics, when set, is served on GET /metrics, and requests are
 	// counted in it by route and status.
@@ -38,6 +39,7 @@ type api struct {
 	logger *slog.Logger
 	ready  func(context.Context) error
 	orders Orders
+	sagas  Sagas
 
 	requests *metrics.Counter
 	latency  *metrics.Histogram
@@ -54,7 +56,7 @@ func NewHandler(logger *slog.Logger, opts Options) http.Handler {
 	mux.HandleFunc("GET /healthz", a.healthz)
 	mux.HandleFunc("GET /readyz", a.readyz)
 	if opts.Orders != nil {
-		a.routes(mux, opts.Orders, opts.AdminToken)
+		a.routes(mux, opts.Orders, opts.Sagas, opts.AdminToken)
 	}
 	if opts.Metrics != nil {
 		a.requests = opts.Metrics.Counter("http_requests_total", "HTTP requests, by route pattern and status code.", "route", "code")

@@ -42,6 +42,7 @@ func TestLoadDefaults(t *testing.T) {
 				ShutdownTimeout:   15 * time.Second,
 				LogLevel:          slog.LevelInfo,
 				TimeoutSweep:      time.Second,
+				Mode:              Orchestration,
 			}
 			if !reflect.DeepEqual(cfg, want) {
 				t.Fatalf("got %+v, want %+v", cfg, want)
@@ -64,6 +65,7 @@ func TestLoadOverrides(t *testing.T) {
 		"SAGA_SHUTDOWN_TIMEOUT":      "30s",
 		"SAGA_SHUTDOWN_DRAIN":        "5s",
 		"SAGA_TIMEOUT_SWEEP":         "250ms",
+		"SAGA_MODE":                  "choreography",
 		"SAGA_ADMIN_TOKEN":           "0123456789abcdef0123456789abcdef",
 		"SAGA_LOG_LEVEL":             "DEBUG",
 	}))
@@ -83,6 +85,7 @@ func TestLoadOverrides(t *testing.T) {
 		ShutdownTimeout:   30 * time.Second,
 		ShutdownDrain:     5 * time.Second,
 		TimeoutSweep:      250 * time.Millisecond,
+		Mode:              Choreography,
 		AdminToken:        "0123456789abcdef0123456789abcdef",
 		LogLevel:          slog.LevelDebug,
 	}
@@ -125,6 +128,7 @@ func TestLoadInvalid(t *testing.T) {
 		{"shutdown timeout zero", with("SAGA_SHUTDOWN_TIMEOUT", "0"), "SAGA_SHUTDOWN_TIMEOUT"},
 		{"shutdown timeout text", with("SAGA_SHUTDOWN_TIMEOUT", "soon"), "SAGA_SHUTDOWN_TIMEOUT"},
 		{"shutdown drain negative", with("SAGA_SHUTDOWN_DRAIN", "-1s"), "SAGA_SHUTDOWN_DRAIN"},
+		{"unknown mode", with("SAGA_MODE", "anarchy"), "SAGA_MODE"},
 		{"admin token too short", with("SAGA_ADMIN_TOKEN", "hunter2"), "SAGA_ADMIN_TOKEN"},
 		{"admin token with a space", with("SAGA_ADMIN_TOKEN", "0123456789abcdef 0123456789abcdef"), "SAGA_ADMIN_TOKEN"},
 		{"timeout sweep too fast", with("SAGA_TIMEOUT_SWEEP", "1ms"), "SAGA_TIMEOUT_SWEEP"},

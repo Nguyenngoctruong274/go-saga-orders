@@ -10,6 +10,7 @@ import (
 	"github.com/Nguyenngoctruong274/go-saga-orders/internal/config"
 	"github.com/Nguyenngoctruong274/go-saga-orders/internal/httpapi"
 	"github.com/Nguyenngoctruong274/go-saga-orders/internal/kafka"
+	"github.com/Nguyenngoctruong274/go-saga-orders/internal/message"
 	"github.com/Nguyenngoctruong274/go-saga-orders/internal/metrics"
 	"github.com/Nguyenngoctruong274/go-saga-orders/internal/postgres"
 	"github.com/Nguyenngoctruong274/go-saga-orders/internal/service"
@@ -24,6 +25,10 @@ type Daemon struct {
 	Handlers map[string]Handler
 	// Setup runs once after migrations, for example to load stock.
 	Setup func(context.Context, *sql.DB) error
+	// Events, in choreography mode, returns the handler of order.events
+	// built on the runtime; the daemon then consumes order.events instead
+	// of Topic.
+	Events func(*Runtime) kafka.Handler
 }
 
 // Run is the whole life of a participant daemon: database (opened,
@@ -67,8 +72,16 @@ func Run(ctx context.Context, cfg config.Config, logger *slog.Logger, d Daemon) 
 	consumerOpts := kafka.ConsumerOptions{
 		Brokers: cfg.KafkaBrokers, Group: string(cfg.Service), Topics: []string{d.Topic}, DeadLetters: kc, Logger: logger,
 	}
+	handle := rt.HandleCommand
+	if cfg.Mode == config.Choreography {
+		if d.Events == nil {
+			return fmt.Errorf("%s has no choreography reactions", cfg.Service)
+		}
+		consumerOpts.Group, consumerOpts.Topics, handle = string(cfg.Service)+"-choreography", []string{message.TopicOrderEvents}, d.Events(rt)
+		logger.Info("choreography mode: reacting to order.events")
+	}
 	kafka.Instrument(reg, &consumerOpts)
-	consumer, err := kafka.NewConsumer(consumerOpts, rt.HandleCommand)
+	consumer, err := kafka.NewConsumer(consumerOpts, handle)
 	if err != nil {
 		return err
 	}

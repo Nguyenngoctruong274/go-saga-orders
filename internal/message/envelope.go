@@ -125,6 +125,10 @@ func (e Envelope) Validate() error {
 		if e.Compensate || !e.Deadline.IsZero() {
 			errs = append(errs, errors.New("compensate and deadline belong to commands"))
 		}
+	case KindEvent:
+		if e.Outcome != "" || e.Compensate || !e.Deadline.IsZero() {
+			errs = append(errs, errors.New("outcome, compensate and deadline do not belong to events"))
+		}
 	default:
 		errs = append(errs, fmt.Errorf("kind %q", e.Kind))
 	}

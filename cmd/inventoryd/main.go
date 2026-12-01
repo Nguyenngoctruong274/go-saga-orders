@@ -10,8 +10,10 @@ import (
 	"os/signal"
 	"syscall"
 
+	"github.com/Nguyenngoctruong274/go-saga-orders/internal/choreography"
 	"github.com/Nguyenngoctruong274/go-saga-orders/internal/config"
 	"github.com/Nguyenngoctruong274/go-saga-orders/internal/inventory"
+	"github.com/Nguyenngoctruong274/go-saga-orders/internal/kafka"
 	"github.com/Nguyenngoctruong274/go-saga-orders/internal/message"
 	"github.com/Nguyenngoctruong274/go-saga-orders/internal/participant"
 	"github.com/Nguyenngoctruong274/go-saga-orders/internal/service"
@@ -38,6 +40,9 @@ func run() error {
 		Topic:    message.TopicInventoryCommands,
 		Migrate:  inventory.Migrate,
 		Handlers: inventory.Handlers(),
+		Events: func(rt *participant.Runtime) kafka.Handler {
+			return choreography.NewParticipant(rt, string(cfg.Service), inventory.Handlers(), choreography.InventoryReactions).HandleEvent
+		},
 		Setup: func(ctx context.Context, db *sql.DB) error {
 			if len(cfg.InitialStock) == 0 {
 				return nil

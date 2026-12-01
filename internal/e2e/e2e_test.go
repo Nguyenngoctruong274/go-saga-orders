@@ -13,6 +13,8 @@ import (
 
 	"github.com/twmb/franz-go/pkg/kfake"
 
+	"github.com/Nguyenngoctruong274/go-saga-orders/internal/choreography"
+	"github.com/Nguyenngoctruong274/go-saga-orders/internal/config"
 	"github.com/Nguyenngoctruong274/go-saga-orders/internal/inventory"
 	"github.com/Nguyenngoctruong274/go-saga-orders/internal/kafka"
 	"github.com/Nguyenngoctruong274/go-saga-orders/internal/message"
@@ -33,8 +35,11 @@ const paymentLimit = 1_000_000
 
 // system is the three services wired as their main functions wire them.
 type system struct {
-	orders      *postgres.Store
-	orch        *orchestrator.Orchestrator
+	orders *postgres.Store
+	orch   *orchestrator.Orchestrator
+	// choreo is ordersd in choreography mode; orch is then unused.
+	choreo      *choreography.Orders
+	brokers     []string
 	inventoryDB *sql.DB
 	paymentDB   *sql.DB
 	inventory   *participant.Runtime
@@ -49,6 +54,12 @@ type system struct {
 func (s *system) now() time.Time { return time.Now().UTC().Add(time.Duration(s.skew.Load())) }
 
 func start(t *testing.T, stock map[string]int) *system {
+	t.Helper()
+	return startIn(t, config.Orchestration, stock)
+}
+
+// startIn wires the three services in mode, as their daemons do.
+func startIn(t *testing.T, mode config.Mode, stock map[string]int) *system {
 	t.Helper()
 	cluster, err := kfake.NewCluster(kfake.NumBrokers(1))
 	if err != nil {
@@ -69,7 +80,7 @@ func start(t *testing.T, stock map[string]int) *system {
 		t.Fatal(err)
 	}
 
-	s := &system{ordersMetrics: metrics.NewRegistry(nil), inventoryMetrics: metrics.NewRegistry(nil), paymentMetrics: metrics.NewRegistry(nil)}
+	s := &system{brokers: brokers, ordersMetrics: metrics.NewRegistry(nil), inventoryMetrics: metrics.NewRegistry(nil), paymentMetrics: metrics.NewRegistry(nil)}
 	for _, reg := range []*metrics.Registry{s.ordersMetrics, s.inventoryMetrics, s.paymentMetrics} {
 		metrics.RegisterProcess(reg, time.Now())
 	}
@@ -80,7 +91,12 @@ func start(t *testing.T, stock map[string]int) *system {
 	s.orch = orchestrator.New(s.orders, quiet, orchestrator.WithClock(s.now),
 		orchestrator.WithMetrics(orchestrator.NewMetrics(s.ordersMetrics, s.orders)))
 	background(t, relay.Run)
-	consume(t, brokers, ordersKafka, orchestrator.Group, message.TopicSagaReplies, s.orch.HandleReply, s.ordersMetrics)
+	if mode == config.Choreography {
+		s.choreo = choreography.NewOrders(s.orders, quiet)
+		consume(t, brokers, ordersKafka, choreography.OrdersGroup, message.TopicOrderEvents, s.choreo.HandleEvent, s.ordersMetrics)
+	} else {
+		consume(t, brokers, ordersKafka, orchestrator.Group, message.TopicSagaReplies, s.orch.HandleReply, s.ordersMetrics)
+	}
 
 	// inventoryd
 	s.inventoryDB = testdb.New(t, inventory.Migrate)
@@ -90,14 +106,24 @@ func start(t *testing.T, stock map[string]int) *system {
 	invKafka := client()
 	s.inventory = participant.New(s.inventoryDB, invKafka, "inventoryd", inventory.Handlers(), quiet)
 	s.inventory.Instrument(s.inventoryMetrics)
-	consume(t, brokers, invKafka, "inventoryd", message.TopicInventoryCommands, s.inventory.HandleCommand, s.inventoryMetrics)
+	if mode == config.Choreography {
+		p := choreography.NewParticipant(s.inventory, "inventoryd", inventory.Handlers(), choreography.InventoryReactions)
+		consume(t, brokers, invKafka, "inventoryd"+choreography.GroupSuffix, message.TopicOrderEvents, p.HandleEvent, s.inventoryMetrics)
+	} else {
+		consume(t, brokers, invKafka, "inventoryd", message.TopicInventoryCommands, s.inventory.HandleCommand, s.inventoryMetrics)
+	}
 
 	// paymentd
 	s.paymentDB = testdb.New(t, payment.Migrate)
 	payKafka := client()
 	s.payment = participant.New(s.paymentDB, payKafka, "paymentd", payment.Handlers(paymentLimit), quiet)
 	s.payment.Instrument(s.paymentMetrics)
-	consume(t, brokers, payKafka, "paymentd", message.TopicPaymentCommands, s.payment.HandleCommand, s.paymentMetrics)
+	if mode == config.Choreography {
+		p := choreography.NewParticipant(s.payment, "paymentd", payment.Handlers(paymentLimit), choreography.PaymentReactions)
+		consume(t, brokers, payKafka, "paymentd"+choreography.GroupSuffix, message.TopicOrderEvents, p.HandleEvent, s.paymentMetrics)
+	} else {
+		consume(t, brokers, payKafka, "paymentd", message.TopicPaymentCommands, s.payment.HandleCommand, s.paymentMetrics)
+	}
 	return s
 }
 
@@ -131,16 +157,24 @@ func background(t *testing.T, run func(context.Context) error) {
 
 func (s *system) place(t *testing.T, customer string, items ...order.Item) order.Order {
 	t.Helper()
-	p, err := s.orch.PlaceOrder(context.Background(), order.Spec{CustomerID: customer, Currency: "VND", Items: items})
-	o := p.Order
+	spec := order.Spec{CustomerID: customer, Currency: "VND", Items: items}
+	var (
+		p   orchestrator.Placed
+		err error
+	)
+	if s.choreo != nil {
+		p, err = s.choreo.PlaceOrder(context.Background(), spec)
+	} else {
+		p, err = s.orch.PlaceOrder(context.Background(), spec)
+	}
 	if err != nil {
 		t.Fatal(err)
 	}
-	return o
+	return p.Order
 }
 
 // settled waits until the order is no longer pending and returns its
-// status and saga.
+// status and saga (nil in choreography mode, which has none).
 func (s *system) settled(t *testing.T, id string) (order.Status, *saga.Saga) {
 	t.Helper()
 	deadline := time.Now().Add(20 * time.Second)
@@ -148,6 +182,9 @@ func (s *system) settled(t *testing.T, id string) (order.Status, *saga.Saga) {
 		o, err := s.orders.GetOrder(context.Background(), id)
 		if err != nil {
 			t.Fatal(err)
+		}
+		if o.Status != order.StatusPending && s.choreo != nil {
+			return o.Status, nil
 		}
 		if o.Status != order.StatusPending {
 			sg, err := s.orders.SagaOf(context.Background(), order.Saga.Name, id)

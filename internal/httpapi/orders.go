@@ -21,11 +21,17 @@ import (
 	"github.com/Nguyenngoctruong274/go-saga-orders/internal/saga"
 )
 
-// Orders is what the /v1 API needs from ordersd; *orchestrator.Orchestrator
-// implements it.
+// Orders is what the public /v1 API needs from ordersd. Both modes
+// implement it: *orchestrator.Orchestrator, which returns each order with
+// its saga, and *choreography.Orders, which has no saga to return.
 type Orders interface {
 	PlaceOrder(ctx context.Context, spec order.Spec) (orchestrator.Placed, error)
 	Order(ctx context.Context, id string) (order.Order, *saga.Saga, error)
+}
+
+// Sagas is what the operators' routes need; only the orchestrator has
+// sagas to show and act on.
+type Sagas interface {
 	Saga(ctx context.Context, id string) (*saga.Saga, error)
 	Sagas(ctx context.Context, f postgres.SagaFilter) ([]postgres.SagaSummary, postgres.SagaCursor, error)
 	Abort(ctx context.Context, sagaID, reason string) (*saga.Saga, error)
@@ -50,12 +56,12 @@ const (
 )
 
 // routes registers the /v1 API. The saga routes are for operators and
-// exist only when an admin token is configured.
-func (a *api) routes(mux *http.ServeMux, orders Orders, adminToken string) {
-	a.orders = orders
+// exist only with sagas to show and an admin token configured.
+func (a *api) routes(mux *http.ServeMux, orders Orders, sagas Sagas, adminToken string) {
+	a.orders, a.sagas = orders, sagas
 	mux.HandleFunc("POST /v1/orders", a.placeOrder)
 	mux.HandleFunc("GET /v1/orders/{id}", a.getOrder)
-	if adminToken == "" {
+	if sagas == nil || adminToken == "" {
 		return
 	}
 	digest := sha256.Sum256([]byte(adminToken))
@@ -223,7 +229,7 @@ func (a *api) getOrder(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *api) getSaga(w http.ResponseWriter, r *http.Request) {
-	sg, err := a.orders.Saga(r.Context(), r.PathValue("id"))
+	sg, err := a.sagas.Saga(r.Context(), r.PathValue("id"))
 	if err != nil {
 		a.fail(w, r, err)
 		return
@@ -254,7 +260,7 @@ func (a *api) listSagas(w http.ResponseWriter, r *http.Request) {
 		}
 		f.After = c
 	}
-	page, next, err := a.orders.Sagas(r.Context(), f)
+	page, next, err := a.sagas.Sagas(r.Context(), f)
 	if err != nil {
 		a.fail(w, r, err)
 		return
@@ -316,7 +322,7 @@ func (a *api) abortSaga(w http.ResponseWriter, r *http.Request) {
 	if !a.decode(w, r, &req) || !textField(w, "reason", req.Reason) {
 		return
 	}
-	sg, err := a.orders.Abort(r.Context(), r.PathValue("id"), req.Reason)
+	sg, err := a.sagas.Abort(r.Context(), r.PathValue("id"), req.Reason)
 	if err != nil {
 		a.fail(w, r, err)
 		return
@@ -329,7 +335,7 @@ func (a *api) replaySaga(w http.ResponseWriter, r *http.Request) {
 	if !a.decode(w, r, &req) || !textField(w, "note", req.Note) {
 		return
 	}
-	sg, err := a.orders.Replay(r.Context(), r.PathValue("id"), req.Note)
+	sg, err := a.sagas.Replay(r.Context(), r.PathValue("id"), req.Note)
 	if err != nil {
 		a.fail(w, r, err)
 		return

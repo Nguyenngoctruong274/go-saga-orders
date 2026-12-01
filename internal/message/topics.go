@@ -36,7 +36,7 @@ const Partitions = 6
 // topics.
 func Topics() []TopicSpec {
 	var out []TopicSpec
-	for _, t := range []string{TopicInventoryCommands, TopicPaymentCommands, TopicSagaReplies} {
+	for _, t := range []string{TopicInventoryCommands, TopicPaymentCommands, TopicSagaReplies, TopicOrderEvents} {
 		out = append(out, TopicSpec{Name: t, Partitions: Partitions}, TopicSpec{Name: DeadLetter(t), Partitions: 1})
 	}
 	return out

@@ -60,6 +60,9 @@ type Config struct {
 	// TimeoutSweep (ordersd) is how often overdue commands are looked
 	// for. A lost reply is noticed at most this long after its deadline.
 	TimeoutSweep time.Duration
+	// Mode selects orchestration or choreography. All three daemons must
+	// run the same mode.
+	Mode Mode
 	// AdminToken (ordersd) is the bearer token of the operators' saga
 	// API; empty disables that API. It is never logged or echoed.
 	AdminToken string
@@ -75,6 +78,19 @@ type Config struct {
 	// receipt, or that its reply is lost after the effect committed.
 	FaultFailRate, FaultDropReplyRate float64
 }
+
+// Mode is how the place-order saga runs.
+type Mode string
+
+// Modes.
+const (
+	// Orchestration: ordersd drives a saga per order with commands and
+	// replies (the default).
+	Orchestration Mode = "orchestration"
+	// Choreography: the services react to each other's events on
+	// order.events; nobody drives.
+	Choreography Mode = "choreography"
+)
 
 // Load reads the configuration of svc from environment variables, applying
 // defaults for optional values. It reports every invalid value at once so
@@ -98,6 +114,7 @@ func load(svc Service, getenv func(string) string) (Config, error) {
 		ShutdownTimeout:   15 * time.Second,
 		LogLevel:          slog.LevelInfo,
 		TimeoutSweep:      time.Second,
+		Mode:              Orchestration,
 	}
 
 	var errs []error
@@ -158,6 +175,14 @@ func load(svc Service, getenv func(string) string) (Config, error) {
 		} else {
 			cfg.TimeoutSweep = d
 		}
+	}
+
+	switch m := Mode(getenv("SAGA_MODE")); m {
+	case "":
+	case Orchestration, Choreography:
+		cfg.Mode = m
+	default:
+		errs = append(errs, fmt.Errorf("SAGA_MODE: must be %s or %s, got %q", Orchestration, Choreography, m))
 	}
 
 	if tok := getenv("SAGA_ADMIN_TOKEN"); tok != "" {

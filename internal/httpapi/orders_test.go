@@ -92,7 +92,7 @@ func serve(t *testing.T, f *fakeOrders, adminToken string, logs io.Writer) http.
 	if logs == nil {
 		logs = io.Discard
 	}
-	return NewHandler(slog.New(slog.NewJSONHandler(logs, nil)), Options{Orders: f, AdminToken: adminToken})
+	return NewHandler(slog.New(slog.NewJSONHandler(logs, nil)), Options{Orders: f, Sagas: f, AdminToken: adminToken})
 }
 
 func do(t *testing.T, h http.Handler, method, path, body string, headers map[string]string) *httptest.ResponseRecorder {
@@ -320,5 +320,18 @@ func TestMetricsEndpointAndRequestCounts(t *testing.T) {
 	}
 	if strings.Contains(body, "/v1/orders/a") {
 		t.Fatal("a raw path became a label value")
+	}
+}
+
+// onlyOrders is the choreography side: orders, no sagas.
+type onlyOrders struct{ fakeOrders }
+
+func TestNoSagaRoutesWithoutSagas(t *testing.T) {
+	h := NewHandler(slog.New(slog.DiscardHandler), Options{Orders: &onlyOrders{}, AdminToken: token})
+	if rec := do(t, h, "GET", "/v1/sagas", "", map[string]string{"Authorization": "Bearer " + token}); rec.Code != 404 {
+		t.Fatalf("saga routes without sagas: %d", rec.Code)
+	}
+	if rec := do(t, h, "GET", "/v1/orders/order-1", "", nil); rec.Code != 200 {
+		t.Fatalf("orders: %d", rec.Code)
 	}
 }
