@@ -24,27 +24,19 @@ to every order.
 [Participants](#participants) · [API](#api) ·
 [Orchestration vs choreography](#orchestration-vs-choreography) ·
 [Metrics and alerts](#metrics-and-alerts) ·
+[Benchmarks](#benchmarks) · [Design decisions](#design-decisions) ·
 [Configuration](#configuration) · [Roadmap](#roadmap)
 
 Built in public over ten days, one tested increment a day
-([roadmap](#roadmap)). So far: the saga domain, a deterministic state
-machine with fenced attempts, deadlines and compensation (day 2), and the
-message contracts with a Kafka client that keeps per-saga order, retries
-in place, dead-letters poison records and commits only what it handled,
-tested against an in-memory Kafka (day 3), and ordersd's storage: orders,
-sagas and an outbox written in one transaction with optimistic locking,
-relayed to Kafka by a single leader in per-saga order (day 4), and the
-orchestrator that drives each order's saga from the participants' replies,
-exactly once per reply through an inbox (day 5), and the two participants,
-inventoryd and paymentd, which turn each command into exactly one effect
-and one reply however often Kafka delivers it, proven end to end under
-injected faults (day 6), and timeouts with backoff, compensation of steps
-whose outcome is unknown, and dead-lettered sagas an operator can replay
-(day 7), and the HTTP API: idempotent order placement, each order with its
-saga's timeline, and the operators' saga list, abort and replay (day 8),
-and a choreography mode running the same participants on events,
-compared with the orchestrator on the same tests, plus Prometheus metrics
-and alert rules checked against what the daemons export (day 9).
+([roadmap](#roadmap)), and released as v1.0.0: a deterministic saga state
+machine with fenced attempts, deadlines and compensation; an outbox and
+an inbox on both sides of Kafka, so every effect happens once; three
+daemons with their own databases; timeouts with backoff, dead-lettered
+sagas and operator replay; an idempotent HTTP API with each order's
+timeline; a choreography mode on the same participants for comparison;
+Prometheus metrics and tested alert rules; a Docker stack driven end to
+end in CI. [Design decisions](#design-decisions) explains the choices,
+[Benchmarks](#benchmarks) what they cost.
 
 ## Why
 
@@ -119,9 +111,23 @@ effect is a message.
 | `internal/inventory` | inventoryd's domain: stock, reservations held and released per order, tombstones for releases that come first |
 | `internal/payment` | paymentd's domain: authorizations per order, declines over a limit, voids and their tombstones |
 | `internal/e2e` | End-to-end tests of the three services over an in-memory Kafka, in both modes, with and without injected faults, over HTTP, and of the metrics and alert rules |
-| `deploy/prometheus` | Scrape configuration and alert rules |
+| `deploy/prometheus` | Scrape configuration, alert rules and their `promtool` tests |
+| `scripts/smoke.sh` | Drives a running stack end to end: readiness, a confirmed and a declined order, metrics, Prometheus |
 
 ## Quick start
+
+The whole system in Docker: PostgreSQL, Redpanda, the three daemons and
+Prometheus, then a smoke run that places a confirmed and a declined order
+and checks the metrics and Prometheus's targets and rules.
+
+```sh
+make stack           # docker compose --profile stack: :8080-8082, Prometheus on :9090
+make smoke           # scripts/smoke.sh
+SAGA_MODE=choreography make stack   # the other mode (make down first)
+make down
+```
+
+Or the daemons from source against the compose dependencies:
 
 ```sh
 make up              # PostgreSQL (orders, inventory, payment DBs) + Redpanda
@@ -143,7 +149,9 @@ The operators' saga API is off unless ordersd gets a token:
 
 `make test` runs the unit tests with the race detector (PostgreSQL tests
 skip); `make test-db` runs them all against the compose PostgreSQL; `make lint` runs
-golangci-lint; `make build` puts the three binaries in `bin/`. The Docker
+golangci-lint; `make rules` checks the Prometheus config and runs the
+alert rule tests; `make bench` and `make bench-e2e` run the benchmarks;
+`make build` puts the three binaries in `bin/`. The Docker
 image holds all three daemons; pick one with the entrypoint
 (`docker run --entrypoint /paymentd ...`).
 
@@ -729,8 +737,90 @@ do: `SagaDeadLettered` and `OutboxStalled`, `SagasNotFinishing`,
 `FaultInjectionOn` and `DaemonRestarting` open a ticket.
 `TestAlertsUseExportedMetrics` reads every expression and fails if it
 names a metric no daemon exports, so a renamed metric cannot silently
-disable an alert; `TestMetricsTellWhatHappened` runs three orders and
+disable an alert; `deploy/prometheus/alerts_test.yml` feeds the rules
+series with `promtool test rules` and checks that each alert fires when it
+should, with its labels and text, and stays quiet when it should not; `TestMetricsTellWhatHappened` runs three orders and
 reads the story back from the three services' metrics.
+
+## Benchmarks
+
+Measured with `make bench` and `make bench-e2e` in a 2-core Linux
+container (Intel Xeon, 2.1 GHz), PostgreSQL 16 on the same machine with
+`fsync` on, and the in-memory Kafka (kfake) the tests use. They measure
+this code, not a Kafka cluster.
+
+| Benchmark | Result |
+|---|---|
+| A saga, created and run through its three steps (`saga.BenchmarkHappyPath`) | 2.1 µs, 17 allocations |
+| Payment declined and reservation released (`BenchmarkCompensation`) | 2.4 µs |
+| A command wrapped, encoded, decoded and read back (`message.BenchmarkCommandRoundTrip`) | 13 µs |
+| Counter increment from both cores (`metrics.BenchmarkCounterInc`) | 86 ns, 0 allocations |
+| Histogram observation (`BenchmarkHistogramObserve`) | 72 ns, 0 allocations |
+| Scrape of a registry the size of ordersd's (`BenchmarkScrape`) | 76 µs, 19 KB |
+| Order placed to confirmed, one at a time (`e2e.BenchmarkOrderLatency`) | orchestration 21 ms, choreography 12 ms |
+| Orders confirmed per second, 8 clients (`e2e.BenchmarkOrdersEndToEnd`) | orchestration 98, choreography 205 |
+| Messages per confirmed order | orchestration 4, choreography 3 |
+
+The state machine and the contracts cost microseconds; an order's time
+is spent in hops. In orchestration a confirmed order crosses Kafka four
+times and ordersd's relay twice (reserve out, reply in, authorize out,
+reply in), each hop a consumer poll and a PostgreSQL transaction that
+commits to disk; the choreography crosses three times and relays once,
+hence half the latency and twice the throughput on this machine. A CPU
+profile of the throughput run shows the process busy a third of the
+time, most of it in syscalls: the bottleneck is round trips, not Go code.
+Removing the saga's redundant writes (unchanged steps, a count of the
+timeline) was tried and made no measurable difference, so it was not
+kept.
+
+The metrics were measured before they were tuned: a scrape took 492 µs
+and 1.2 MB, because each label value built a new `strings.Replacer`, and
+each counter increment allocated its series key. Shared replacers and a
+fixed-size array as the key brought them to the numbers above.
+
+## Design decisions
+
+- **Orchestration by default, choreography to compare.** Money and stock
+  are held between steps, so a stuck order has a cost. A saga per order
+  gives every order a deadline, a bounded number of retries, a timeline
+  and an operator's abort and replay; the choreography is faster and has
+  no central component, and leaves a stuck order pending with nobody
+  noticing (`TestOutageWithoutAnOrchestrator`).
+- **A pure state machine.** `internal/saga` takes the clock as an
+  argument and does no I/O, so every transition is unit-tested and fuzzed;
+  the orchestrator only loads, decides and saves.
+- **Fenced attempts instead of trusting order.** Every command carries
+  its step's attempt number, and a reply that quotes another is ignored.
+  Late replies to retried or timed-out attempts cannot move a saga.
+- **Unknown means undo.** A step that timed out may have happened, so it
+  is compensated, and every compensation tolerates undoing nothing
+  (tombstones refuse the action if it arrives afterwards).
+- **Outbox and inbox, never a dual write.** A transition and the commands
+  it decided commit together and are relayed after; every consumer records
+  a message's id in the transaction of its effect and stores its answer,
+  so a redelivery is answered again, not applied again.
+- **One relay, ordered per saga.** A transaction-scoped advisory lock
+  makes one ordersd instance publish at a time, and a failed row holds
+  back the rows of its saga only: messages of one saga may repeat, never
+  reorder.
+- **Backoff in the database.** A retry is an outbox row due later on the
+  database's clock, so instances with skewed clocks agree on when it
+  goes, and the sweeper needs no timers of its own.
+- **PostgreSQL row locks rather than distributed locks.** Replies,
+  timeouts and operators all take the saga's row lock; any instance can
+  handle anything, and a race resolves to "the second one finds the
+  attempt settled".
+- **Integer money, ISO currencies, checked overflow.** Totals are int64
+  minor units with overflow checks; floats never appear.
+- **Few dependencies.** franz-go and lib/pq. The metrics are a small
+  exposition writer, topics are created with raw protocol requests, and
+  the tests run against PostgreSQL and an in-memory Kafka that speaks the
+  real protocol, so CI needs nothing but a PostgreSQL service.
+- **Failure is tested, not assumed.** Fault injection on both
+  participants, a crash between commit and offset, a broker outage, a
+  participant that never answers, racing replies and racing clients each
+  have a test; CI also runs the fuzzer, the alert rule tests and the
+  whole stack in Docker in both modes.
 
 ## Configuration
 
@@ -767,7 +857,7 @@ invalid variable at once and exits.
 - [x] **Day 7**: Timeouts and retries: step deadlines, backoff for retriable replies, timeout triggers compensation, dead-lettered sagas, operator replay
 - [x] **Day 8**: API: `POST /v1/orders`, `GET /v1/orders/{id}` with the saga timeline, `GET /v1/sagas`, abort and replay; end-to-end tests over Kafka and PostgreSQL
 - [x] **Day 9**: Choreography mode with the same participants; orchestration vs choreography compared; metrics and alerts
-- [ ] **Day 10**: Docker stack (three daemons, Redpanda, PostgreSQL, Prometheus), benchmarks, design decisions, v1.0.0
+- [x] **Day 10**: Docker stack (three daemons, Redpanda, PostgreSQL, Prometheus), benchmarks, design decisions, v1.0.0
 
 ## Notes
 
